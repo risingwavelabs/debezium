@@ -7,11 +7,13 @@
 package io.debezium.connector.postgresql;
 
 import java.sql.SQLException;
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.function.Predicate;
 
 import org.apache.kafka.connect.data.Schema;
 import org.apache.kafka.connect.errors.ConnectException;
@@ -19,18 +21,28 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import io.debezium.annotation.NotThreadSafe;
+import io.debezium.config.Configuration;
 import io.debezium.connector.common.CdcSourceTaskContext;
 import io.debezium.connector.postgresql.PostgresConnectorConfig.LogicalDecoder;
 import io.debezium.connector.postgresql.connection.PostgresConnection;
 import io.debezium.connector.postgresql.connection.PostgresDefaultValueConverter;
 import io.debezium.connector.postgresql.connection.ReplicaIdentityInfo;
 import io.debezium.jdbc.JdbcConnection;
+import io.debezium.pipeline.spi.Offsets;
 import io.debezium.relational.CustomConverterRegistry;
 import io.debezium.relational.RelationalDatabaseSchema;
 import io.debezium.relational.Table;
 import io.debezium.relational.TableId;
 import io.debezium.relational.TableSchemaBuilder;
 import io.debezium.relational.Tables;
+import io.debezium.relational.ddl.DdlParser;
+import io.debezium.relational.history.HistoryRecordComparator;
+import io.debezium.relational.history.SchemaHistory;
+import io.debezium.relational.history.SchemaHistoryException;
+import io.debezium.relational.history.SchemaHistoryListener;
+import io.debezium.relational.history.TableChanges;
+import io.debezium.schema.HistorizedDatabaseSchema;
+import io.debezium.schema.SchemaChangeEvent;
 import io.debezium.spi.topic.TopicNamingStrategy;
 
 /**
@@ -42,7 +54,7 @@ import io.debezium.spi.topic.TopicNamingStrategy;
  * @author Horia Chiorean
  */
 @NotThreadSafe
-public class PostgresSchema extends RelationalDatabaseSchema {
+public class PostgresSchema extends RelationalDatabaseSchema implements HistorizedDatabaseSchema<TableId> {
 
     protected final static String PUBLIC_SCHEMA_NAME = "public";
     private final static Logger LOGGER = LoggerFactory.getLogger(PostgresSchema.class);
@@ -51,6 +63,7 @@ public class PostgresSchema extends RelationalDatabaseSchema {
     private final Map<Integer, TableId> relationIdToTableId;
     private final boolean readToastableColumns;
     private final PostgresConnectorConfig connectorConfig;
+    private final PostgresSchemaHistory schemaHistory;
 
     /**
      * Create a schema component given the supplied {@link PostgresConnectorConfig Postgres connector configuration}.
@@ -69,6 +82,7 @@ public class PostgresSchema extends RelationalDatabaseSchema {
         this.tableIdToToastableColumns = new HashMap<>();
         this.relationIdToTableId = new HashMap<>();
         this.readToastableColumns = connectorConfig.skipRefreshSchemaOnMissingToastableData();
+        this.schemaHistory = new PostgresSchemaHistory();
     }
 
     private static TableSchemaBuilder getTableSchemaBuilder(PostgresConnectorConfig config, PostgresValueConverter valueConverter,
@@ -292,5 +306,114 @@ public class PostgresSchema extends RelationalDatabaseSchema {
     public boolean tableInformationComplete() {
         // PostgreSQL does not support HistorizedDatabaseSchema - so no tables are recovered
         return false;
+    }
+
+    @Override
+    public boolean isHistorized() {
+        return true;
+    }
+
+    @Override
+    public void applySchemaChange(SchemaChangeEvent schemaChange) {
+        // no-op
+    }
+
+    @Override
+    public void recover(Offsets<?, ?> offsets) {
+        // no-op
+    }
+
+    @Override
+    public void initializeStorage() {
+        // no-op
+    }
+
+    @Override
+    public Predicate<String> ddlFilter() {
+        return null;
+    }
+
+    @Override
+    public boolean skipUnparseableDdlStatements() {
+        return false;
+    }
+
+    @Override
+    public boolean storeOnlyCapturedTables() {
+        return false;
+    }
+
+    @Override
+    public boolean storeOnlyCapturedDatabases() {
+        return false;
+    }
+
+    @Override
+    public SchemaHistory getSchemaHistory() {
+        return schemaHistory;
+    }
+}
+
+class PostgresSchemaHistory implements SchemaHistory {
+
+    @Override
+    public void configure(
+                          Configuration config,
+                          HistoryRecordComparator comparator,
+                          SchemaHistoryListener listener,
+                          boolean useCatalogBeforeSchema) {
+        // no-op
+    }
+
+    @Override
+    public void start() {
+        // no-op
+    }
+
+    @Override
+    public void record(
+                       Map<String, ?> source, Map<String, ?> position, String databaseName, String ddl)
+            throws SchemaHistoryException {
+        // no-op
+    }
+
+    @Override
+    public void record(
+                       Map<String, ?> source,
+                       Map<String, ?> position,
+                       String databaseName,
+                       String schemaName,
+                       String ddl,
+                       TableChanges changes,
+                       Instant timestamp)
+            throws SchemaHistoryException {
+        // no-op
+    }
+
+    @Override
+    public void recover(
+                        Map<Map<String, ?>, Map<String, ?>> offsets, Tables schema, DdlParser ddlParser)
+            throws InterruptedException {
+        // no-op
+    }
+
+    @Override
+    public void stop() {
+        // no-op
+    }
+
+    @Override
+    public boolean exists() {
+        return true;
+    }
+
+    @Override
+    public boolean storageExists() {
+        return true;
+    }
+
+    @Override
+    public void initializeStorage() {
+        // no-op
     }
 }

@@ -37,9 +37,11 @@ import io.debezium.connector.postgresql.connection.ReplicationStream;
 import io.debezium.connector.postgresql.connection.WalPositionLocator;
 import io.debezium.heartbeat.Heartbeat;
 import io.debezium.pipeline.ErrorHandler;
+import io.debezium.pipeline.EventDispatcher;
 import io.debezium.pipeline.monitor.OffsetActivityMonitor;
 import io.debezium.pipeline.monitor.OffsetActivityMonitorService;
 import io.debezium.pipeline.source.spi.StreamingChangeEventSource;
+import io.debezium.pipeline.spi.OffsetContext;
 import io.debezium.relational.TableId;
 import io.debezium.snapshot.SnapshotterService;
 import io.debezium.util.Clock;
@@ -265,7 +267,32 @@ public class PostgresStreamingChangeEventSource implements StreamingChangeEventS
         while (context.isRunning()
                 && haveNotReceivedStreamingStoppingLsn(offsetContext, lastCompletelyProcessedLsn)
                 && !commitOffsetFailure) {
-            boolean receivedMessage = stream.readPending(message -> processReplicationMessages(partition, offsetContext, stream, message));
+            boolean receivedMessage = stream.readPending(new ReplicationStream.ReplicationMessageProcessor() {
+                @Override
+                public void process(ReplicationMessage message) throws SQLException, InterruptedException {
+                    processReplicationMessages(partition, offsetContext, stream, message);
+                }
+
+                @Override
+                public EventDispatcher<PostgresPartition, TableId> getEventDispatcher() {
+                    return dispatcher;
+                }
+
+                @Override
+                public PostgresPartition getPartition() {
+                    return partition;
+                }
+
+                @Override
+                public OffsetContext getOffsetContext() {
+                    return offsetContext;
+                }
+
+                @Override
+                public boolean includeSchemaChange() {
+                    return connectorConfig.includeSchemaChangeRecords();
+                }
+            });
 
             probeConnectionIfNeeded();
 
@@ -438,9 +465,32 @@ public class PostgresStreamingChangeEventSource implements StreamingChangeEventS
         LOGGER.info("Searching for WAL resume position");
         while (context.isRunning() && resumeLsn.get() == null) {
 
-            boolean receivedMessage = stream.readPending(message -> {
-                final Lsn lsn = stream.lastReceivedLsn();
-                resumeLsn.set(walPosition.resumeFromLsn(lsn, message).orElse(null));
+            boolean receivedMessage = stream.readPending(new ReplicationStream.ReplicationMessageProcessor() {
+                @Override
+                public void process(ReplicationMessage message) throws SQLException, InterruptedException {
+                    final Lsn lsn = stream.lastReceivedLsn();
+                    resumeLsn.set(walPosition.resumeFromLsn(lsn, message).orElse(null));
+                }
+
+                @Override
+                public EventDispatcher<PostgresPartition, TableId> getEventDispatcher() {
+                    return dispatcher;
+                }
+
+                @Override
+                public PostgresPartition getPartition() {
+                    return partition;
+                }
+
+                @Override
+                public OffsetContext getOffsetContext() {
+                    return offsetContext;
+                }
+
+                @Override
+                public boolean includeSchemaChange() {
+                    return connectorConfig.includeSchemaChangeRecords();
+                }
             });
 
             if (receivedMessage) {
