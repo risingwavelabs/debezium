@@ -111,6 +111,8 @@ public class SqlServerStreamingChangeEventSource implements StreamingChangeEvent
     private final NotificationService<SqlServerPartition, SqlServerOffsetContext> notificationService;
     private final OffsetActivityMonitorService offsetActivityMonitorService;
     private OffsetActivityMonitor<SqlServerPartition, SqlServerOffsetContext> offsetActivityMonitor;
+    private Runnable onConnectedCallback;
+    private final AtomicBoolean connectedSignaled = new AtomicBoolean(false);
 
     public SqlServerStreamingChangeEventSource(SqlServerConnectorConfig connectorConfig, SqlServerConnection dataConnection,
                                                SqlServerConnection metadataConnection,
@@ -139,6 +141,10 @@ public class SqlServerStreamingChangeEventSource implements StreamingChangeEvent
         this.streamingExecutionContexts = new HashMap<>();
         this.checkAgent = true;
         this.offsetActivityMonitorService = OffsetActivityMonitorService.lookup(connectorConfig.getServiceRegistry());
+    }
+
+    public void setOnConnectedCallback(Runnable callback) {
+        this.onConnectedCallback = callback;
     }
 
     @Override
@@ -242,6 +248,10 @@ public class SqlServerStreamingChangeEventSource implements StreamingChangeEvent
                 }
                 else if (!checkAgent) {
                     checkAgent = true;
+                }
+
+                if (connectedSignaled.compareAndSet(false, true) && onConnectedCallback != null) {
+                    onConnectedCallback.run();
                 }
                 // There is no change in the database
                 if (toLsn.compareTo(lastProcessedPosition.getCommitLsn()) <= 0 && streamingExecutionContext.getShouldIncreaseFromLsn()) {

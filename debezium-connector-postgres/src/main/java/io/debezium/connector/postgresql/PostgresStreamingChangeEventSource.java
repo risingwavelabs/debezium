@@ -105,6 +105,7 @@ public class PostgresStreamingChangeEventSource implements StreamingChangeEventS
     private PostgresOffsetContext effectiveOffset;
     private final OffsetActivityMonitorService offsetActivityMonitorService;
     private OffsetActivityMonitor<PostgresPartition, PostgresOffsetContext> offsetActivityMonitor;
+    private Runnable onConnectedCallback;
 
     private ElapsedTimeStrategy refreshXmin;
     private Long lastXmin;
@@ -128,6 +129,13 @@ public class PostgresStreamingChangeEventSource implements StreamingChangeEventS
             this.refreshXmin = ElapsedTimeStrategy.constant(Clock.SYSTEM, connectorConfig.xminFetchInterval().toMillis());
         }
         this.offsetActivityMonitorService = OffsetActivityMonitorService.lookup(connectorConfig.getServiceRegistry());
+    }
+
+    /**
+     * Set a callback to be invoked once the replication connection is truly established.
+     */
+    public void setOnConnectedCallback(Runnable callback) {
+        this.onConnectedCallback = callback;
     }
 
     @Override
@@ -217,6 +225,11 @@ public class PostgresStreamingChangeEventSource implements StreamingChangeEventS
                 replicationStream.set(replicationConnection.startStreaming(walPosition.getLastEventStoredLsn(), walPosition));
                 stream = this.replicationStream.get();
                 stream.startKeepAlive(Threads.newSingleThreadExecutor(PostgresConnector.class, connectorConfig.getLogicalName(), KEEP_ALIVE_THREAD_NAME));
+            }
+
+            // Signal connected only when the final streaming session is ready.
+            if (onConnectedCallback != null) {
+                onConnectedCallback.run();
             }
             processMessages(context, partition, this.effectiveOffset, stream);
         }
