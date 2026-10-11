@@ -660,6 +660,16 @@ public abstract class BinlogSourceInfoTest<S extends BinlogSourceInfo, O extends
     }
 
     @Test
+    void shouldNotTreatPositionWithZeroServerIdAsDifferentServer() {
+        // Snapshot records carry server id 0, which is unknown rather than a different server.
+        final Document snapshot = positionWithServerId("mysql-bin.000003", 154, 0, 2_000);
+        final Document streaming = positionWithServerId("mysql-bin.000003", 900, 223344, 1_000);
+
+        assertThatDocument(snapshot).isAtOrBefore(streaming);
+        assertThatDocument(streaming).isAfter(snapshot);
+    }
+
+    @Test
     void shouldNotComparePositionsWithInvalidFilenameFormat() {
         assertThrows(IllegalArgumentException.class, () -> {
             Document history = positionWithoutGtids("mysql-bin.000001", 1, 0, 0);
