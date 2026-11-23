@@ -319,6 +319,7 @@ public class BufferedLogMinerStreamingChangeEventSource extends AbstractLogMiner
             logPendingTransactions();
 
             final ProcessResult result = calculateNewStartScn(startScn, endScn, getOffsetContext().getCommitScn().getMaxCommittedScn());
+            getOffsetContext().removeSnapshotPendingTransactionsIfSnapshotScnReached();
 
             dispatchHeartbeatEvent();
 
@@ -665,7 +666,6 @@ public class BufferedLogMinerStreamingChangeEventSource extends AbstractLogMiner
         }
 
         updateCommitMetrics(row, Duration.between(start, Instant.now()), numEvents);
-        getOffsetContext().removeSnapshotPendingTransaction(transactionId);
     }
 
     @Override
