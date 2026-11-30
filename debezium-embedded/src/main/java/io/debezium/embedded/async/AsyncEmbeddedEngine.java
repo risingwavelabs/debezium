@@ -31,6 +31,7 @@ import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
 import java.util.function.Function;
@@ -116,6 +117,8 @@ public final class AsyncEmbeddedEngine<R> implements DebeziumEngine<R>, AsyncEng
     private final AtomicReference<State> state = new AtomicReference<>(State.CREATING);
     private final List<EngineSourceTask> tasks = new ArrayList<>();
     private final List<Future<Void>> pollingFutures = new CopyOnWriteArrayList<>();
+    private volatile boolean pollingTasksSubmitted;
+    private final AtomicBoolean pollingStoppedNotified = new AtomicBoolean();
     private final ThreadLocal<Boolean> engineThread = ThreadLocal.withInitial(() -> false);
     private final ExecutorService taskService;
     private final ExecutorService recordService;
@@ -317,6 +320,7 @@ public final class AsyncEmbeddedEngine<R> implements DebeziumEngine<R>, AsyncEng
                 runCleanup("source tasks", this::stopSourceTasks);
                 interrupted |= awaitExecutor(taskService);
                 interrupted |= awaitExecutor(recordService);
+                runCleanup("polling callback", this::notifyPollingStopped);
                 // Consumers may acknowledge records after the pre-stop commit. Persist those
                 // offsets once no worker can add more, without invoking a stopped task again.
                 runCleanup("remaining offsets", this::flushRemainingOffsets);
@@ -547,7 +551,7 @@ public final class AsyncEmbeddedEngine<R> implements DebeziumEngine<R>, AsyncEng
      * @param tasks {@link List<EngineSourceTask>} of source tasks which should poll for the records.
      */
     private void runTasksPolling(final List<EngineSourceTask> tasks)
-            throws ExecutionException {
+            throws ExecutionException, InterruptedException {
         LOGGER.debug("Calling connector callback before starting polling.");
         connectorCallback.ifPresent(DebeziumEngine.ConnectorCallback::pollingStarted);
         if (isShutdownRequested()) {
@@ -563,6 +567,7 @@ public final class AsyncEmbeddedEngine<R> implements DebeziumEngine<R>, AsyncEng
                 processor.initialize(recordService, transformations);
                 pollingFutures.add(taskCompletionService.submit(new PollRecords(task, processor, state)));
             }
+            pollingTasksSubmitted = true;
         }
         catch (RejectedExecutionException e) {
             if (getEngineState().compareTo(State.POLLING_TASKS) > 0) {
@@ -576,8 +581,8 @@ public final class AsyncEmbeddedEngine<R> implements DebeziumEngine<R>, AsyncEng
 
         for (int completed = 0; completed < tasks.size();) {
             if (isShutdownRequested()) {
-                // The shutdown owner awaits worker termination; polling has not necessarily stopped yet.
-                return;
+                // The shutdown owner will also check for successful polling after workers finish.
+                break;
             }
             try {
                 // shutdownNow() can remove queued work without completing its queue wrapper.
@@ -599,8 +604,28 @@ public final class AsyncEmbeddedEngine<R> implements DebeziumEngine<R>, AsyncEng
             }
         }
 
-        LOGGER.debug("Calling connector callback after polling has stopped.");
-        connectorCallback.ifPresent(DebeziumEngine.ConnectorCallback::pollingStopped);
+        notifyPollingStopped();
+    }
+
+    private void notifyPollingStopped() throws InterruptedException {
+        if (!pollingTasksSubmitted || pollingStoppedNotified.get()) {
+            return;
+        }
+        for (Future<Void> future : pollingFutures) {
+            if (!future.isDone()) {
+                return;
+            }
+            try {
+                future.get();
+            }
+            catch (ExecutionException | CancellationException e) {
+                return;
+            }
+        }
+        if (pollingStoppedNotified.compareAndSet(false, true)) {
+            LOGGER.debug("Calling connector callback after polling has stopped.");
+            connectorCallback.ifPresent(DebeziumEngine.ConnectorCallback::pollingStopped);
+        }
     }
 
     /**
@@ -705,12 +730,13 @@ public final class AsyncEmbeddedEngine<R> implements DebeziumEngine<R>, AsyncEng
     /**
      * Stops task polling if they haven't stopped yet. Some tasks may be stuck in the polling, we should interrupt such tasks.
      */
-    private void stopPollingIfNeeded() {
+    private void stopPollingIfNeeded() throws InterruptedException {
         for (Future<Void> pollingFuture : pollingFutures) {
             if (!pollingFuture.isDone()) {
                 pollingFuture.cancel(true);
             }
         }
+        notifyPollingStopped();
     }
 
     /** Runs task cleanup independently of polling and keeps shared resources alive until it ends. */
