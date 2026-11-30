@@ -547,6 +547,9 @@ public final class AsyncEmbeddedEngine<R> implements DebeziumEngine<R>, AsyncEng
             throws ExecutionException {
         LOGGER.debug("Calling connector callback before starting polling.");
         connectorCallback.ifPresent(DebeziumEngine.ConnectorCallback::pollingStarted);
+        if (isShutdownRequested()) {
+            return;
+        }
 
         LOGGER.debug("Starting tasks polling.");
         final ExecutorCompletionService<Void> taskCompletionService = new ExecutorCompletionService(taskService);
@@ -568,20 +571,28 @@ public final class AsyncEmbeddedEngine<R> implements DebeziumEngine<R>, AsyncEng
             }
         }
 
-        for (int completed = 0; completed < tasks.size() && !isShutdownRequested();) {
+        for (int completed = 0; completed < tasks.size();) {
+            if (isShutdownRequested()) {
+                // The shutdown owner awaits worker termination; polling has not necessarily stopped yet.
+                return;
+            }
             try {
                 // shutdownNow() can remove queued work without completing its queue wrapper.
                 // The shutdown owner awaits worker termination; the run thread must not await
                 // completion-queue entries that may never be published.
                 Future<Void> result = taskCompletionService.poll(100, TimeUnit.MILLISECONDS);
                 if (result != null) {
-                    completed++;
                     result.get();
+                    completed++;
                     LOGGER.debug("Task #{} out of {} tasks has stopped polling.", completed, tasks.size());
                 }
             }
-            catch (InterruptedException | CancellationException e) {
+            catch (InterruptedException e) {
                 LOGGER.info("Task interrupted while polling.");
+            }
+            catch (CancellationException e) {
+                LOGGER.info("Task cancelled while polling.");
+                return;
             }
         }
 

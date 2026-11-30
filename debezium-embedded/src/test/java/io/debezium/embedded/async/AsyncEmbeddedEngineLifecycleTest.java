@@ -30,6 +30,7 @@ import org.junit.rules.TemporaryFolder;
 
 import io.debezium.connector.simple.SimpleSourceConnector;
 import io.debezium.embedded.KafkaConnectUtil;
+import io.debezium.engine.DebeziumEngine;
 
 /** Resource ownership across initialization, shutdown, and completion, using real engines. */
 public class AsyncEmbeddedEngineLifecycleTest {
@@ -153,6 +154,34 @@ public class AsyncEmbeddedEngineLifecycleTest {
     }
 
     @Test(timeout = 10000)
+    public void shutdownDoesNotReportSuccessfulPollingWhileConsumerIsBlocked() throws Exception {
+        blockConsumer = true;
+        AtomicBoolean pollingStopped = new AtomicBoolean();
+        var engine = engine(false, new DebeziumEngine.ConnectorCallback() {
+            @Override
+            public void pollingStopped() {
+                pollingStopped.set(true);
+            }
+        });
+        var run = threads.submit(engine);
+        try {
+            assertThat(entered.await(5, TimeUnit.SECONDS)).isTrue();
+            engine.close();
+            run.get(5, TimeUnit.SECONDS);
+            assertThat(engine.hasPendingCleanup()).isTrue();
+            assertThat(pollingStopped.get()).isFalse();
+        }
+        finally {
+            release.countDown();
+            if (!engine.isShutdownRequested()) {
+                engine.close();
+            }
+            engine.cleanupCompletion().toCompletableFuture().get(5, TimeUnit.SECONDS);
+        }
+        assertThat(pollingStopped.get()).isFalse();
+    }
+
+    @Test(timeout = 10000)
     public void taskStopCanReleaseAnInFlightRecordConsumer() throws Exception {
         blockConsumer = consumerWaitsForTaskStop = true;
         var engine = engine(true);
@@ -204,6 +233,11 @@ public class AsyncEmbeddedEngineLifecycleTest {
     }
 
     private AsyncEmbeddedEngine<?> engine(boolean store) throws Exception {
+        return engine(store, new DebeziumEngine.ConnectorCallback() {
+        });
+    }
+
+    private AsyncEmbeddedEngine<?> engine(boolean store, DebeziumEngine.ConnectorCallback callback) throws Exception {
         Properties props = new Properties();
         props.setProperty("name", "lifecycle-review");
         props.setProperty("connector.class", Connector.class.getName());
@@ -219,7 +253,7 @@ public class AsyncEmbeddedEngineLifecycleTest {
             props.setProperty("offset.storage", Store.class.getName());
         }
         var builder = new AsyncEmbeddedEngine.AsyncEngineBuilder<SourceRecord>();
-        builder.using(props);
+        builder.using(props).using(callback);
         if (consumerWaitsForTaskStop) {
             props.setProperty(AsyncEngineConfig.RECORD_PROCESSING_ORDER.name(), "UNORDERED");
             builder.notifying(record -> block());
