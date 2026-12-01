@@ -1048,9 +1048,9 @@ public final class AsyncEmbeddedEngine<R> implements DebeziumEngine<R>, AsyncEng
             final AtomicReference<Throwable> flushError = new AtomicReference<>();
             final Future<Void> flush = offsetWriter.doFlush((Throwable error, Void result) -> flushError.set(error));
             if (flush == null) {
-                // Unlike beginFlush() returning false, a null flush means serialization failed.
+                // Unlike beginFlush() returning false, a null future is not a successful no-op.
                 Throwable failure = flushError.get();
-                onFailure.accept(failure != null ? failure : new IOException("Offset flush failed before submission"));
+                onFailure.accept(failure != null ? failure : new IOException("Offset flush returned no completion future"));
                 offsetWriter.cancelFlush();
                 return false;
             }
