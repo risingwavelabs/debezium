@@ -14,8 +14,11 @@ import java.util.Map;
 import java.util.Properties;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
+import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -43,6 +46,73 @@ import io.debezium.engine.format.KeyValueHeaderChangeEventFormat;
 public class AsyncEmbeddedEngineShutdownTest {
     @Rule
     public TemporaryFolder temporaryFolder = new TemporaryFolder();
+
+    @Test(timeout = 10000)
+    public void recordExecutorShutdownFailureStillForcesShutdown() throws Exception {
+        recordExecutorFailureStillForcesShutdown(true);
+    }
+
+    @Test(timeout = 10000)
+    public void recordExecutorAwaitFailureStillForcesShutdown() throws Exception {
+        recordExecutorFailureStillForcesShutdown(false);
+    }
+
+    private void recordExecutorFailureStillForcesShutdown(boolean failShutdown) throws Exception {
+        var failure = new IllegalStateException("record executor shutdown failed");
+        var executor = new ThreadPoolExecutor(1, 1, 0, TimeUnit.MILLISECONDS, new LinkedBlockingQueue<>()) {
+            private volatile boolean forced;
+
+            @Override
+            public void shutdown() {
+                if (failShutdown) {
+                    throw failure;
+                }
+                super.shutdown();
+            }
+
+            @Override
+            public boolean awaitTermination(long timeout, TimeUnit unit) throws InterruptedException {
+                if (!forced) {
+                    throw failure;
+                }
+                return super.awaitTermination(timeout, unit);
+            }
+
+            @Override
+            public List<Runnable> shutdownNow() {
+                forced = true;
+                return super.shutdownNow();
+            }
+        };
+        var running = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        executor.execute(() -> {
+            running.countDown();
+            try {
+                release.await();
+            }
+            catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+        });
+        var engine = (AsyncEmbeddedEngine<?>) build(DebeziumAsyncEngineTestUtils.NoOpConnector.class, (success, message, error) -> {
+        });
+        var field = AsyncEmbeddedEngine.class.getDeclaredField("recordService");
+        field.setAccessible(true);
+        ((ExecutorService) field.get(engine)).shutdownNow();
+        field.set(engine, executor);
+        try {
+            assertThat(running.await(5, TimeUnit.SECONDS)).isTrue();
+            engine.close();
+            engine.cleanupCompletion().toCompletableFuture().get(5, TimeUnit.SECONDS);
+            assertThat(executor.isTerminated()).isTrue();
+            assertThat(engine.getShutdownFailure()).isSameAs(failure);
+        }
+        finally {
+            release.countDown();
+            executor.shutdownNow();
+        }
+    }
 
     public static class BothFailConnector extends SimpleSourceConnector {
         @Override

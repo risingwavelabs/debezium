@@ -700,17 +700,23 @@ public final class AsyncEmbeddedEngine<R> implements DebeziumEngine<R>, AsyncEng
      */
     private void stopRecordService() {
         boolean interrupted = false;
-        recordService.shutdown();
         try {
+            recordService.shutdown();
             recordService.awaitTermination(config.getLong(AsyncEngineConfig.RECORD_PROCESSING_SHUTDOWN_TIMEOUT_MS), TimeUnit.MILLISECONDS);
         }
         catch (InterruptedException e) {
             interrupted = true;
         }
-        recordService.shutdownNow();
-        // The owner awaits actual termination after task.stop(), which may release a consumer.
-        if (interrupted) {
-            Thread.currentThread().interrupt();
+        finally {
+            try {
+                // The owner awaits actual termination after task.stop(), which may release a consumer.
+                recordService.shutdownNow();
+            }
+            finally {
+                if (interrupted) {
+                    Thread.currentThread().interrupt();
+                }
+            }
         }
     }
 
