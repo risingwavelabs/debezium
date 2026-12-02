@@ -46,6 +46,13 @@ public abstract class RelationalBaseSourceConnector extends BaseSourceConnector 
     }
 
     /**
+     * Called by the embedded engine before waiting for initialization during shutdown.
+     * Cancel outstanding connection validation and wait for its resources to be released.
+     */
+    public void cancelValidation() {
+    }
+
+    /**
      * Validates connection to database.
      */
     protected abstract void validateConnection(Map<String, ConfigValue> configValues, Configuration config);

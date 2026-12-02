@@ -14,6 +14,7 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.atLeastOnce;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.mockConstruction;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
@@ -23,7 +24,9 @@ import java.sql.Connection;
 import java.sql.SQLException;
 import java.time.Duration;
 import java.util.HashMap;
+import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executors;
@@ -41,6 +44,43 @@ import io.debezium.pipeline.source.spi.StreamingChangeEventSource;
 import io.debezium.pipeline.spi.Offsets;
 
 public class SqlServerShutdownTest {
+    @Test(timeout = 10000)
+    public void shutdownAwaitsValidationWorkerAfterCallerTimesOut() throws Exception {
+        var connector = new SqlServerConnector();
+        var closing = new CountDownLatch(1);
+        var aborts = new CountDownLatch(2);
+        var releaseClose = new CompletableFuture<Void>();
+        var executor = Executors.newSingleThreadExecutor();
+        try (var connections = mockConstruction(SqlServerConnection.class, (connection, context) -> {
+            doAnswer(call -> {
+                closing.countDown();
+                releaseClose.join();
+                return null;
+            }).when(connection).close();
+            doAnswer(call -> {
+                aborts.countDown();
+                return null;
+            }).when(connection).forceClose();
+        })) {
+            var result = connector.validate(Map.of(
+                    "topic.prefix", "validation-test", "database.names", "test", "database.hostname", "localhost",
+                    "database.user", "user", "database.password", "password", "connection.validation.timeout.ms", "500"));
+            assertTrue(result.configValues().stream().flatMap(value -> value.errorMessages().stream())
+                    .anyMatch(message -> message.contains("Connection validation timed out")));
+            assertTrue(closing.await(2, TimeUnit.SECONDS));
+            var shutdown = executor.submit(connector::cancelValidation);
+            assertTrue(aborts.await(2, TimeUnit.SECONDS));
+            assertFalse(shutdown.isDone());
+            releaseClose.complete(null);
+            shutdown.get(2, TimeUnit.SECONDS);
+            assertEquals(1, connections.constructed().size());
+        }
+        finally {
+            releaseClose.complete(null);
+            executor.shutdownNow();
+        }
+    }
+
     @Test(timeout = 10000)
     public void stopsBeforeStreamingWithBlockedJdbcMonitor() throws Exception {
         stopBlockedTask(false);

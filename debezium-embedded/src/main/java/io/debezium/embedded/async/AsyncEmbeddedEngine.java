@@ -65,6 +65,7 @@ import io.debezium.annotation.VisibleForTesting;
 import io.debezium.config.CommonConnectorConfig;
 import io.debezium.config.Configuration;
 import io.debezium.config.Instantiator;
+import io.debezium.connector.common.RelationalBaseSourceConnector;
 import io.debezium.embedded.ConverterBuilder;
 import io.debezium.embedded.DebeziumEngineCommon;
 import io.debezium.embedded.EmbeddedEngineChangeEvent;
@@ -312,6 +313,9 @@ public final class AsyncEmbeddedEngine<R> implements DebeziumEngine<R>, AsyncEng
     private void startShutdown() {
         ExecutorService shutdown = newTaskCleanupExecutor();
         shutdown.execute(() -> {
+            if (connector.connectConnector() instanceof RelationalBaseSourceConnector relational) {
+                runCleanup("connection validation", relational::cancelValidation);
+            }
             boolean interrupted = initialization.awaitCompletion();
             try {
                 runCleanup("record executor", this::stopRecordService);
