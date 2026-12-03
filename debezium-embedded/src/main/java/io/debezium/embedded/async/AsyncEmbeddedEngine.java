@@ -290,6 +290,8 @@ public final class AsyncEmbeddedEngine<R> implements DebeziumEngine<R>, AsyncEng
 
         LOGGER.debug("Stopping " + AsyncEmbeddedEngine.class.getName());
         LOGGER.info("Engine state has changed from '{}' to '{}'", engineState, State.STOPPING);
+        // Cleanup waits for initialization to return, which may require an interrupt.
+        initialization.interruptIfRunning();
         startShutdown();
     }
 

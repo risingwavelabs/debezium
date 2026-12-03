@@ -11,17 +11,26 @@ import java.util.concurrent.CountDownLatch;
 final class LifecycleGate {
     private final CountDownLatch finished = new CountDownLatch(1);
     private boolean claimed;
+    private Thread runningThread;
 
     synchronized boolean begin() {
         if (claimed) {
             return false;
         }
         claimed = true;
+        runningThread = Thread.currentThread();
         return true;
     }
 
-    void finish() {
+    synchronized void finish() {
+        runningThread = null;
         finished.countDown();
+    }
+
+    synchronized void interruptIfRunning() {
+        if (runningThread != null && runningThread != Thread.currentThread()) {
+            runningThread.interrupt();
+        }
     }
 
     /** Cancels an operation that has not begun, otherwise waits for its actual completion. */
