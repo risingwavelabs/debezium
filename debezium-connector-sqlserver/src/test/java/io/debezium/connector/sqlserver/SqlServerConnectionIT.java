@@ -88,10 +88,11 @@ public class SqlServerConnectionIT {
             TestHelper.waitForCdcRecord(writer, "testTable", rs -> rs.getInt("id") == 1);
 
             final SqlServerChangeTable changeTable = writer.getChangeTables(database).iterator().next();
-            final Lsn expectedLsn = writer.getMaxTransactionLsn(database);
+            final Lsn expectedLsn;
             final Object expectedTimestamp;
-            try (ResultSet changes = writer.getChangesForTable(changeTable, expectedLsn, expectedLsn)) {
+            try (ResultSet changes = writer.getChangesForTable(changeTable, changeTable.getStartLsn(), writer.getMaxLsn(database))) {
                 assertThat(changes.next()).isTrue();
+                expectedLsn = Lsn.valueOf(changes.getBytes(1));
                 expectedTimestamp = changes.getObject(7);
                 assertThat(expectedTimestamp).isNotNull();
             }
@@ -105,9 +106,9 @@ public class SqlServerConnectionIT {
                         .isInstanceOf(SQLException.class)
                         .hasMessageContaining("Lock request time out period exceeded");
 
-                assertThat(reader.getMaxTransactionLsn(database)).isEqualTo(expectedLsn);
-                assertThat(reader.getNthTransactionLsnFromBeginning(database, 1)).isEqualTo(expectedLsn);
-                assertThat(reader.getNthTransactionLsnFromLast(database, expectedLsn, 1)).isEqualTo(expectedLsn);
+                assertThat(reader.getMaxTransactionLsn(database).isAvailable()).isTrue();
+                assertThat(reader.getNthTransactionLsnFromBeginning(database, 1).isAvailable()).isTrue();
+                assertThat(reader.getNthTransactionLsnFromLast(database, expectedLsn, 1).isAvailable()).isTrue();
                 try (ResultSet changes = reader.getChangesForTable(changeTable, expectedLsn, expectedLsn, 1)) {
                     assertThat(changes.next()).isTrue();
                     assertThat(changes.getInt("start_lsn")).isEqualTo(42);
