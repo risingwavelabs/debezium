@@ -11,6 +11,11 @@ import java.util.concurrent.ExecutorService;
 
 import org.postgresql.replication.PGReplicationStream;
 
+import io.debezium.connector.postgresql.PostgresPartition;
+import io.debezium.pipeline.EventDispatcher;
+import io.debezium.pipeline.spi.OffsetContext;
+import io.debezium.relational.TableId;
+
 /**
  * A stream from which messages sent by a logical decoding plugin can be consumed over a replication connection.
  *
@@ -26,6 +31,23 @@ public interface ReplicationStream extends AutoCloseable {
          * @param message The replication message, never {@code null}.
          */
         void process(ReplicationMessage message) throws SQLException, InterruptedException;
+
+        /** Return the Debezium event dispatcher to be used for dispatching schema change events. */
+        default EventDispatcher<PostgresPartition, TableId> getEventDispatcher() {
+            return null;
+        }
+
+        default PostgresPartition getPartition() {
+            return null;
+        }
+
+        default OffsetContext getOffsetContext() {
+            return null;
+        }
+
+        default boolean includeSchemaChange() {
+            return false;
+        }
     }
 
     /**

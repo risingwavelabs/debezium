@@ -62,6 +62,8 @@ public abstract class BinlogHistoryRecordComparator extends HistoryRecordCompara
     @Override
     @VisibleForTesting
     public boolean isPositionAtOrBefore(Document recorded, Document desired) {
+        LOGGER.debug("recorded: " + recorded);
+        LOGGER.debug("desired: " + desired);
         final String recordedGtid = getGtidSet(recorded);
         final String desiredGtid = getGtidSet(desired);
         if (desiredGtid != null) {
@@ -110,8 +112,9 @@ public abstract class BinlogHistoryRecordComparator extends HistoryRecordCompara
             return false;
         }
 
-        // Both positions are missing GTIDs, compare servers. A missing server id is not a different server:
-        // snapshot offsets never carry one, as there is no way to tell which primary of a topology wrote the change.
+        // Both positions are missing GTIDs, compare servers. A missing or zero server id is
+        // unknown, not a different server: snapshot records carry server id 0, and the restart
+        // position carries none.
         if (hasServerId(recorded) && hasServerId(desired) && getServerId(recorded) != getServerId(desired)) {
             // These are from different servers.
             // Their binlog coordinates are not related, so the only thing that is possible is to compare
@@ -176,13 +179,13 @@ public abstract class BinlogHistoryRecordComparator extends HistoryRecordCompara
     }
 
     /**
-     * Get whether the position carries a server unique identifier.
+     * Get whether the position carries a non-zero server unique identifier.
      *
      * @param document the document to inspect, should not be null
-     * @return true if the document has a server identifier, false otherwise
+     * @return true if the document has a non-zero server identifier, false otherwise
      */
     protected boolean hasServerId(Document document) {
-        return document.has(BinlogSourceInfo.SERVER_ID_KEY);
+        return document.getLong(BinlogSourceInfo.SERVER_ID_KEY, 0L) != 0;
     }
 
     /**

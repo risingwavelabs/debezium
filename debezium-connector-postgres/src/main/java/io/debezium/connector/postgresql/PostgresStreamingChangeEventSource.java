@@ -12,13 +12,18 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.OptionalLong;
+import java.util.concurrent.AbstractExecutorService;
+import java.util.concurrent.CancellationException;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.Executor;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Future;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.BooleanSupplier;
+import java.util.function.Consumer;
 
 import org.apache.kafka.connect.errors.ConnectException;
 import org.postgresql.core.BaseConnection;
@@ -37,9 +42,11 @@ import io.debezium.connector.postgresql.connection.ReplicationStream;
 import io.debezium.connector.postgresql.connection.WalPositionLocator;
 import io.debezium.heartbeat.Heartbeat;
 import io.debezium.pipeline.ErrorHandler;
+import io.debezium.pipeline.EventDispatcher;
 import io.debezium.pipeline.monitor.OffsetActivityMonitor;
 import io.debezium.pipeline.monitor.OffsetActivityMonitorService;
 import io.debezium.pipeline.source.spi.StreamingChangeEventSource;
+import io.debezium.pipeline.spi.OffsetContext;
 import io.debezium.relational.TableId;
 import io.debezium.snapshot.SnapshotterService;
 import io.debezium.util.Clock;
@@ -91,6 +98,13 @@ public class PostgresStreamingChangeEventSource implements StreamingChangeEventS
     // In case of failure we are going to terminate the processing gracefully from the current thread.
     private volatile boolean commitOffsetFailure = false;
 
+    // Keep-alive thread may fail silently (e.g., connection reset during status update).
+    // This flag allows the main processMessages loop to detect the failure and exit gracefully,
+    // triggering engine restart via the error handler.
+    private volatile boolean keepAliveFailure = false;
+    private volatile Throwable keepAliveError = null;
+    private volatile boolean keepAliveStopping = false;
+
     // Flag to indicate that the connector is closing to prevent new LSN flush operations
     private volatile boolean isClosing = false;
 
@@ -103,6 +117,7 @@ public class PostgresStreamingChangeEventSource implements StreamingChangeEventS
     private PostgresOffsetContext effectiveOffset;
     private final OffsetActivityMonitorService offsetActivityMonitorService;
     private OffsetActivityMonitor<PostgresPartition, PostgresOffsetContext> offsetActivityMonitor;
+    private Runnable onConnectedCallback;
 
     private ElapsedTimeStrategy refreshXmin;
     private Long lastXmin;
@@ -126,6 +141,64 @@ public class PostgresStreamingChangeEventSource implements StreamingChangeEventS
             this.refreshXmin = ElapsedTimeStrategy.constant(Clock.SYSTEM, connectorConfig.xminFetchInterval().toMillis());
         }
         this.offsetActivityMonitorService = OffsetActivityMonitorService.lookup(connectorConfig.getServiceRegistry());
+    }
+
+    /**
+     * Set a callback to be invoked once the replication connection is truly established.
+     */
+    @Override
+    public void setOnConnectedCallback(Runnable callback) {
+        this.onConnectedCallback = callback;
+    }
+
+    /**
+     * Abort the underlying PG connections from a thread other than the source thread, so that an
+     * in-flight {@code connection.commit()} stuck in uninterruptible native JDBC I/O is unblocked
+     * via {@link java.io.IOException}. The wedged commit then unwinds through {@link #execute}'s
+     * finally block, which runs {@link #cleanUpStreamingOnStop} and releases the keep-alive thread
+     * + replication slot.
+     *
+     * <p>Used by the coordinator's stop path as a last-resort escape hatch when {@code
+     * executor.shutdownNow()} has failed to terminate the source thread within the configured
+     * shutdown timeout, because {@link Thread#interrupt()} does not unblock native JDBC sockets.
+     *
+     * <p>Uses {@link java.sql.Connection#abort(Executor)} (JDBC 4.1) rather than {@code close()}.
+     * pgjdbc's {@code close()} iterates prepared statements via {@code
+     * PgStatement.closeForNextExecution()}, which acquires the {@code ResourceLock} that the wedged
+     * {@code commit()} is holding for the duration of its native socket I/O. This deadlocks the
+     * close. {@code abort()} on pgjdbc instead does a CAS-guarded raw {@code Socket.close()} with
+     * zero lock acquisition (see {@code QueryExecutorCloseAction.abort()}), which causes the wedged
+     * thread's blocked socket read/write to throw {@code IOException} and release the {@code
+     * ResourceLock}.
+     */
+    @Override
+    public void forceCloseConnection() {
+        LOGGER.warn("Force-aborting PG connections to unblock wedged native I/O");
+        Executor abortExecutor = Runnable::run;
+        try {
+            if (connection != null) {
+                java.sql.Connection raw = connection.connection(false);
+                if (raw != null) {
+                    raw.abort(abortExecutor);
+                }
+            }
+        }
+        catch (Exception e) {
+            // Not expected on the abort path: abort() does a raw Socket.close() and should not
+            // throw under normal operation, so surface it at warn instead of swallowing silently.
+            LOGGER.warn("Exception while force-aborting regular PG connection", e);
+        }
+        try {
+            if (replicationConnection instanceof io.debezium.jdbc.JdbcConnection) {
+                java.sql.Connection raw = ((io.debezium.jdbc.JdbcConnection) replicationConnection).connection(false);
+                if (raw != null) {
+                    raw.abort(abortExecutor);
+                }
+            }
+        }
+        catch (Exception e) {
+            LOGGER.warn("Exception while force-aborting replication connection", e);
+        }
     }
 
     @Override
@@ -188,8 +261,12 @@ public class PostgresStreamingChangeEventSource implements StreamingChangeEventS
             }
 
             // Start keep alive thread to prevent connection timeout during time-consuming operations the DB side.
+            // Use monitored executor to detect keep-alive failures.
+            keepAliveFailure = false;
+            keepAliveError = null;
+            keepAliveStopping = false;
             ReplicationStream stream = this.replicationStream.get();
-            stream.startKeepAlive(Threads.newSingleThreadExecutor(PostgresConnector.class, connectorConfig.getLogicalName(), KEEP_ALIVE_THREAD_NAME));
+            stream.startKeepAlive(createMonitoredKeepAliveExecutor());
 
             // If we need to do a pre-snapshot streaming catch up, we should allow the snapshot transaction to persist
             // but normally we want to start streaming without any open transactions.
@@ -210,11 +287,20 @@ public class PostgresStreamingChangeEventSource implements StreamingChangeEventS
                     LOGGER.info("Commit failed while preparing for reconnect", e);
                 }
                 walPosition.enableFiltering();
+                keepAliveStopping = true;
                 stream.stopKeepAlive();
                 replicationConnection.reconnect();
                 replicationStream.set(replicationConnection.startStreaming(walPosition.getLastEventStoredLsn(), walPosition));
                 stream = this.replicationStream.get();
-                stream.startKeepAlive(Threads.newSingleThreadExecutor(PostgresConnector.class, connectorConfig.getLogicalName(), KEEP_ALIVE_THREAD_NAME));
+                keepAliveFailure = false;
+                keepAliveError = null;
+                keepAliveStopping = false;
+                stream.startKeepAlive(createMonitoredKeepAliveExecutor());
+            }
+
+            // Signal connected only when the final streaming session is ready.
+            if (onConnectedCallback != null) {
+                onConnectedCallback.run();
             }
             processMessages(context, partition, this.effectiveOffset, stream);
         }
@@ -233,6 +319,7 @@ public class PostgresStreamingChangeEventSource implements StreamingChangeEventS
             // executor pool
             ReplicationStream stream = replicationStream.get();
             if (stream != null) {
+                keepAliveStopping = true;
                 stream.stopKeepAlive();
             }
             // TODO author=Horia Chiorean date=08/11/2016 description=Ideally we'd close the stream, but it's not reliable atm (see javadoc)
@@ -264,8 +351,34 @@ public class PostgresStreamingChangeEventSource implements StreamingChangeEventS
         int noMessageIterations = 0;
         while (context.isRunning()
                 && haveNotReceivedStreamingStoppingLsn(offsetContext, lastCompletelyProcessedLsn)
-                && !commitOffsetFailure) {
-            boolean receivedMessage = stream.readPending(message -> processReplicationMessages(partition, offsetContext, stream, message));
+                && !commitOffsetFailure
+                && !keepAliveFailure) {
+            boolean receivedMessage = stream.readPending(new ReplicationStream.ReplicationMessageProcessor() {
+                @Override
+                public void process(ReplicationMessage message) throws SQLException, InterruptedException {
+                    processReplicationMessages(partition, offsetContext, stream, message);
+                }
+
+                @Override
+                public EventDispatcher<PostgresPartition, TableId> getEventDispatcher() {
+                    return dispatcher;
+                }
+
+                @Override
+                public PostgresPartition getPartition() {
+                    return partition;
+                }
+
+                @Override
+                public OffsetContext getOffsetContext() {
+                    return offsetContext;
+                }
+
+                @Override
+                public boolean includeSchemaChange() {
+                    return connectorConfig.includeSchemaChangeRecords();
+                }
+            });
 
             probeConnectionIfNeeded();
 
@@ -299,6 +412,7 @@ public class PostgresStreamingChangeEventSource implements StreamingChangeEventS
                 LOGGER.info("Streaming resumed");
             }
         }
+        throwIfKeepAliveFailed();
     }
 
     private Long getSlotXmin() throws SQLException {
@@ -436,11 +550,34 @@ public class PostgresStreamingChangeEventSource implements StreamingChangeEventS
         int noMessageIterations = 0;
 
         LOGGER.info("Searching for WAL resume position");
-        while (context.isRunning() && resumeLsn.get() == null) {
+        while (context.isRunning() && resumeLsn.get() == null && !keepAliveFailure) {
 
-            boolean receivedMessage = stream.readPending(message -> {
-                final Lsn lsn = stream.lastReceivedLsn();
-                resumeLsn.set(walPosition.resumeFromLsn(lsn, message).orElse(null));
+            boolean receivedMessage = stream.readPending(new ReplicationStream.ReplicationMessageProcessor() {
+                @Override
+                public void process(ReplicationMessage message) throws SQLException, InterruptedException {
+                    final Lsn lsn = stream.lastReceivedLsn();
+                    resumeLsn.set(walPosition.resumeFromLsn(lsn, message).orElse(null));
+                }
+
+                @Override
+                public EventDispatcher<PostgresPartition, TableId> getEventDispatcher() {
+                    return dispatcher;
+                }
+
+                @Override
+                public PostgresPartition getPartition() {
+                    return partition;
+                }
+
+                @Override
+                public OffsetContext getOffsetContext() {
+                    return offsetContext;
+                }
+
+                @Override
+                public boolean includeSchemaChange() {
+                    return connectorConfig.includeSchemaChangeRecords();
+                }
             });
 
             if (receivedMessage) {
@@ -457,6 +594,7 @@ public class PostgresStreamingChangeEventSource implements StreamingChangeEventS
 
             probeConnectionIfNeeded();
         }
+        throwIfKeepAliveFailed();
         LOGGER.info("WAL resume position '{}' discovered", resumeLsn.get());
     }
 
@@ -464,6 +602,143 @@ public class PostgresStreamingChangeEventSource implements StreamingChangeEventS
         if (connectionProbeTimer.hasElapsed()) {
             connection.prepareQuery("SELECT 1");
             connection.commit();
+        }
+    }
+
+    /**
+     * Creates a keep-alive executor that monitors for failures. When the keep-alive task fails
+     * (e.g., connection reset during status update), the failure is recorded so the main
+     * processMessages loop can detect it and trigger engine restart.
+     */
+    private ExecutorService createMonitoredKeepAliveExecutor() {
+        ExecutorService delegate = Threads.newSingleThreadExecutor(PostgresConnector.class, connectorConfig.getLogicalName(), KEEP_ALIVE_THREAD_NAME);
+        return new MonitoredKeepAliveExecutor(delegate, () -> keepAliveStopping, this::recordKeepAliveFailure);
+    }
+
+    private void throwIfKeepAliveFailed() {
+        if (keepAliveFailure) {
+            throw new ConnectException("Keep-alive thread failed, replication stream is no longer healthy", keepAliveError);
+        }
+    }
+
+    private void recordKeepAliveFailure(Throwable t) {
+        if (!keepAliveFailure) {
+            keepAliveError = t;
+            keepAliveFailure = true;
+        }
+    }
+
+    private static boolean isKeepAliveStopException(BooleanSupplier stopping, Throwable t) {
+        if (stopping.getAsBoolean() || Thread.currentThread().isInterrupted()) {
+            return true;
+        }
+
+        Throwable current = t;
+        while (current != null) {
+            if (current instanceof InterruptedException
+                    || current instanceof CancellationException
+                    || current instanceof java.nio.channels.ClosedByInterruptException) {
+                return true;
+            }
+            current = current.getCause();
+        }
+
+        return false;
+    }
+
+    /**
+     * A delegating ExecutorService that wraps submitted tasks to detect keep-alive thread failures.
+     * Only the methods used by ReplicationStream.startKeepAlive are overridden.
+     */
+    static class MonitoredKeepAliveExecutor extends AbstractExecutorService {
+        private final ExecutorService delegate;
+        private final BooleanSupplier stopping;
+        private final Consumer<Throwable> failureRecorder;
+
+        MonitoredKeepAliveExecutor(ExecutorService delegate, BooleanSupplier stopping, Consumer<Throwable> failureRecorder) {
+            this.delegate = delegate;
+            this.stopping = stopping;
+            this.failureRecorder = failureRecorder;
+        }
+
+        @Override
+        public void execute(Runnable command) {
+            delegate.execute(() -> {
+                try {
+                    command.run();
+                    Throwable failure = completedTaskFailure(command);
+                    if (failure != null) {
+                        if (delegate.isShutdown() || isKeepAliveStopException(stopping, failure)) {
+                            LOGGER.debug("Keep-alive thread stopped during shutdown/reconnect", failure);
+                            return;
+                        }
+                        LOGGER.error("Keep-alive thread failed, will trigger streaming restart", failure);
+                        failureRecorder.accept(failure);
+                    }
+                    else if (!delegate.isShutdown()
+                            && !stopping.getAsBoolean()
+                            && !Thread.currentThread().isInterrupted()) {
+                        LOGGER.error("Keep-alive thread stopped unexpectedly, will trigger streaming restart");
+                        failureRecorder.accept(new IllegalStateException("Keep-alive thread stopped unexpectedly"));
+                    }
+                }
+                catch (Throwable t) {
+                    if (delegate.isShutdown() || isKeepAliveStopException(stopping, t)) {
+                        LOGGER.debug("Keep-alive thread stopped during shutdown/reconnect", t);
+                        return;
+                    }
+                    LOGGER.error("Keep-alive thread failed, will trigger streaming restart", t);
+                    failureRecorder.accept(t);
+                    throw t;
+                }
+            });
+        }
+
+        private Throwable completedTaskFailure(Runnable command) {
+            if (!(command instanceof Future<?>)) {
+                return null;
+            }
+
+            Future<?> future = (Future<?>) command;
+            try {
+                future.get();
+                return null;
+            }
+            catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                return e;
+            }
+            catch (ExecutionException e) {
+                return e.getCause();
+            }
+            catch (CancellationException e) {
+                return e;
+            }
+        }
+
+        @Override
+        public void shutdown() {
+            delegate.shutdown();
+        }
+
+        @Override
+        public java.util.List<Runnable> shutdownNow() {
+            return delegate.shutdownNow();
+        }
+
+        @Override
+        public boolean isShutdown() {
+            return delegate.isShutdown();
+        }
+
+        @Override
+        public boolean isTerminated() {
+            return delegate.isTerminated();
+        }
+
+        @Override
+        public boolean awaitTermination(long timeout, TimeUnit unit) throws InterruptedException {
+            return delegate.awaitTermination(timeout, unit);
         }
     }
 
