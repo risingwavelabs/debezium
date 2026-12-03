@@ -12,6 +12,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import java.math.BigDecimal;
 import java.math.BigInteger;
 import java.nio.ByteBuffer;
+import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.time.Instant;
 import java.time.OffsetDateTime;
@@ -66,6 +67,57 @@ public class SqlServerConnectionIT {
                 return rs.getInt(1);
             });
             return ZoneOffset.ofTotalSeconds(datetimeoffset * 60);
+        }
+    }
+
+    @Test
+    @FixFor("debezium/dbz#2334")
+    public void shouldNotBlockWhenLsnTimeMappingIsLocked() throws Exception {
+        TestHelper.createTestDatabase();
+        final String database = TestHelper.TEST_DATABASE_1;
+        final Configuration directConfig = TestHelper.defaultConnectorConfig()
+                .with(SqlServerConnectorConfig.DATA_QUERY_MODE, SqlServerConnectorConfig.DataQueryMode.DIRECT.getValue())
+                .build();
+
+        try (SqlServerConnection writer = TestHelper.testConnection();
+                SqlServerConnection locker = TestHelper.adminConnection();
+                SqlServerConnection reader = TestHelper.testConnection(directConfig)) {
+            writer.execute("CREATE TABLE testTable (id int PRIMARY KEY, start_lsn int)");
+            TestHelper.enableTableCdc(writer, "testTable");
+            writer.execute("INSERT INTO testTable VALUES (1, 42)");
+            TestHelper.waitForCdcRecord(writer, "testTable", rs -> rs.getInt("id") == 1);
+
+            final SqlServerChangeTable changeTable = writer.getChangeTables(database).iterator().next();
+            final Lsn expectedLsn = writer.getMaxTransactionLsn(database);
+            final Object expectedTimestamp;
+            try (ResultSet changes = writer.getChangesForTable(changeTable, expectedLsn, expectedLsn)) {
+                assertThat(changes.next()).isTrue();
+                expectedTimestamp = changes.getObject(7);
+                assertThat(expectedTimestamp).isNotNull();
+            }
+
+            locker.execute("USE " + database);
+            locker.setAutoCommit(false);
+            locker.executeWithoutCommitting("SELECT TOP (0) * FROM cdc.lsn_time_mapping WITH (TABLOCKX)");
+            try {
+                reader.execute("USE " + database, "SET LOCK_TIMEOUT 2000");
+                assertThatThrownBy(() -> reader.execute("SELECT COUNT(*) FROM cdc.lsn_time_mapping"))
+                        .isInstanceOf(SQLException.class)
+                        .hasMessageContaining("Lock request time out period exceeded");
+
+                assertThat(reader.getMaxTransactionLsn(database)).isEqualTo(expectedLsn);
+                assertThat(reader.getNthTransactionLsnFromBeginning(database, 1)).isEqualTo(expectedLsn);
+                assertThat(reader.getNthTransactionLsnFromLast(database, expectedLsn, 1)).isEqualTo(expectedLsn);
+                try (ResultSet changes = reader.getChangesForTable(changeTable, expectedLsn, expectedLsn, 1)) {
+                    assertThat(changes.next()).isTrue();
+                    assertThat(changes.getInt("start_lsn")).isEqualTo(42);
+                    assertThat(changes.getObject(7)).isEqualTo(expectedTimestamp);
+                    assertThat(changes.next()).isFalse();
+                }
+            }
+            finally {
+                locker.rollback();
+            }
         }
     }
 
