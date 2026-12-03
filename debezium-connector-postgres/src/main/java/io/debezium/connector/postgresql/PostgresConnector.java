@@ -6,19 +6,23 @@
 
 package io.debezium.connector.postgresql;
 
+import java.sql.Connection;
 import java.sql.SQLException;
 import java.time.Duration;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.stream.Collectors;
 
 import org.apache.kafka.common.config.ConfigDef;
 import org.apache.kafka.common.config.ConfigValue;
 import org.apache.kafka.connect.connector.Task;
 import org.apache.kafka.connect.source.ExactlyOnceSupport;
+import org.postgresql.PGConnection;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -27,9 +31,9 @@ import io.debezium.config.Configuration;
 import io.debezium.connector.common.RelationalBaseSourceConnector;
 import io.debezium.connector.postgresql.connection.PostgresConnection;
 import io.debezium.connector.postgresql.connection.ServerInfo;
+import io.debezium.jdbc.JdbcConfiguration;
 import io.debezium.relational.RelationalDatabaseConnectorConfig;
 import io.debezium.relational.TableId;
-import io.debezium.util.Threads;
 
 /**
  * A Kafka Connect source connector that creates tasks which use Postgresql streaming replication off a logical replication slot
@@ -94,30 +98,72 @@ public class PostgresConnector extends RelationalBaseSourceConnector {
         final PostgresConnectorConfig postgresConfig = new PostgresConnectorConfig(config);
         final ConfigValue hostnameValue = configValues.get(RelationalDatabaseConnectorConfig.HOSTNAME.name());
         Duration timeout = postgresConfig.getConnectionValidationTimeout();
-        // Try to connect to the database ...
+        ValidationConnection connection = new ValidationConnection(postgresConfig.getJdbcConfig());
         try {
-            Threads.runWithTimeout(PostgresConnector.class, () -> {
-                try (PostgresConnection connection = new PostgresConnection(postgresConfig.getJdbcConfig(), PostgresConnection.CONNECTION_VALIDATE_CONNECTION)) {
-                    try {
-                        // Prepare connection without initial statement execution
-                        connection.connection(false);
-                        testConnection(connection);
-                        checkReadOnlyMode(connection, postgresConfig);
-                        checkLoginReplicationRoles(connection);
-                    }
-                    catch (SQLException e) {
-                        LOGGER.error("Failed testing connection for {} with user '{}'", connection.connectionString(),
-                                connection.username(), e);
-                        hostnameValue.addErrorMessage("Error while validating connector config: " + e.getMessage());
-                    }
-                }
-            }, timeout, postgresConfig.getLogicalName(), "connection-validation");
+            validateWithTimeout(postgresConfig.getLogicalName(), timeout, connection, connection::forceClose, () -> {
+                connection.connection(false);
+                testConnection(connection);
+                checkReadOnlyMode(connection, postgresConfig);
+                checkLoginReplicationRoles(connection);
+                return null;
+            });
         }
         catch (TimeoutException e) {
             hostnameValue.addErrorMessage("Connection validation timed out after " + timeout.toMillis() + " ms");
         }
-        catch (Exception e) {
-            hostnameValue.addErrorMessage("Error during connection validation: " + e.getMessage());
+        catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            hostnameValue.addErrorMessage("Connection validation interrupted");
+        }
+        catch (ExecutionException e) {
+            LOGGER.error("Connection validation failed", e.getCause());
+            hostnameValue.addErrorMessage("Error while validating connector config: " + e.getCause().getMessage());
+        }
+    }
+
+    private static final class ValidationConnection extends PostgresConnection {
+        private final AtomicBoolean cancelled = new AtomicBoolean();
+
+        private ValidationConnection(JdbcConfiguration config) {
+            super(config, CONNECTION_VALIDATE_CONNECTION);
+        }
+
+        @Override
+        public synchronized Connection connection(boolean executeOnConnect) throws SQLException {
+            if (cancelled.get()) {
+                throw new SQLException("PostgreSQL validation cancelled");
+            }
+            return super.connection(executeOnConnect);
+        }
+
+        @Override
+        protected void connectionCreated() throws SQLException {
+            // Shutdown may have run before the JDBC driver published its connection.
+            if (cancelled.get()) {
+                currentConnection().abort(Runnable::run);
+                throw new SQLException("PostgreSQL validation cancelled");
+            }
+        }
+
+        private void forceClose() {
+            if (!cancelled.compareAndSet(false, true)) {
+                return;
+            }
+            Connection raw = currentConnection();
+            if (raw != null) {
+                try {
+                    // Wake the backend too: a lock wait can outlive a disconnected client.
+                    try {
+                        raw.unwrap(PGConnection.class).cancelQuery();
+                    }
+                    finally {
+                        raw.abort(Runnable::run);
+                    }
+                }
+                catch (SQLException e) {
+                    throw new DebeziumException("Failed to abort PostgreSQL validation", e);
+                }
+            }
         }
     }
 

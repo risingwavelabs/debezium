@@ -316,7 +316,7 @@ public final class AsyncEmbeddedEngine<R> implements DebeziumEngine<R>, AsyncEng
         ExecutorService shutdown = newTaskCleanupExecutor();
         shutdown.execute(() -> {
             if (connector.connectConnector() instanceof RelationalBaseSourceConnector relational) {
-                runCleanup("connection validation", relational::cancelValidation);
+                runCleanup("startup connections", relational::cancelValidation);
             }
             boolean interrupted = initialization.awaitCompletion();
             try {

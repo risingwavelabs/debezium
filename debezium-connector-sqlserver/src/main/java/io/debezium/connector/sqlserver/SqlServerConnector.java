@@ -15,9 +15,7 @@ import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
-import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.stream.Collectors;
 
@@ -32,7 +30,6 @@ import io.debezium.config.Configuration;
 import io.debezium.connector.common.RelationalBaseSourceConnector;
 import io.debezium.relational.RelationalDatabaseConnectorConfig;
 import io.debezium.relational.TableId;
-import io.debezium.util.Threads;
 
 /**
  * The main connector class used to instantiate configuration and execution classes
@@ -45,8 +42,6 @@ public class SqlServerConnector extends RelationalBaseSourceConnector {
     private static final Logger LOGGER = LoggerFactory.getLogger(SqlServerConnector.class);
 
     private Map<String, String> properties;
-    private final Map<SqlServerConnection, CompletableFuture<Void>> activeValidations = new HashMap<>();
-    private boolean validationCancelled;
 
     @Override
     public String version() {
@@ -71,8 +66,9 @@ public class SqlServerConnector extends RelationalBaseSourceConnector {
 
         final SqlServerConnectorConfig config = new SqlServerConnectorConfig(Configuration.from(properties));
 
-        try (SqlServerConnection connection = connect(config)) {
-            return buildTaskConfigs(connection, config, maxTasks);
+        SqlServerConnection connection = connect(config);
+        try {
+            return withStartupConnection(connection, connection::forceClose, () -> buildTaskConfigs(connection, config, maxTasks));
         }
         catch (SQLException e) {
             throw new IllegalArgumentException("Could not build task configs", e);
@@ -130,10 +126,9 @@ public class SqlServerConnector extends RelationalBaseSourceConnector {
         final ConfigValue userValue = configValues.get(RelationalDatabaseConnectorConfig.USER.name());
         Duration timeout = sqlServerConfig.getConnectionValidationTimeout();
         SqlServerConnection connection = connect(sqlServerConfig);
-        var executor = Threads.newSingleThreadExecutor(SqlServerConnector.class, sqlServerConfig.getLogicalName(), "connection-validation");
         try {
-            var validation = executor.submit(() -> checkDatabaseAccess(connection, sqlServerConfig));
-            List<String> inaccessible = validation.get(timeout.toMillis(), TimeUnit.MILLISECONDS);
+            List<String> inaccessible = validateWithTimeout(sqlServerConfig.getLogicalName(), timeout, connection, connection::forceClose,
+                    () -> checkDatabaseAccess(connection, sqlServerConfig));
             if (!inaccessible.isEmpty()) {
                 userValue.addErrorMessage(String.format(
                         "User %s does not have access to CDC schema in the following databases: %s. This user can only be used in initial_only snapshot mode",
@@ -148,10 +143,7 @@ public class SqlServerConnector extends RelationalBaseSourceConnector {
             else {
                 hostnameValue.addErrorMessage("Connection validation timed out after " + timeout.toMillis() + " ms");
             }
-            try {
-                connection.forceClose();
-            }
-            catch (RuntimeException abortFailure) {
+            for (Throwable abortFailure : e.getSuppressed()) {
                 hostnameValue.addErrorMessage("Failed to abort validation connection: " + abortFailure.getMessage());
             }
         }
@@ -159,67 +151,20 @@ public class SqlServerConnector extends RelationalBaseSourceConnector {
             LOGGER.error("Connection validation failed", e.getCause());
             hostnameValue.addErrorMessage("Unable to connect. Check this and other connection properties. Error: " + e.getCause().getMessage());
         }
-        finally {
-            executor.shutdownNow();
-        }
     }
 
     private List<String> checkDatabaseAccess(SqlServerConnection connection, SqlServerConnectorConfig config) throws SQLException {
-        var finished = new CompletableFuture<Void>();
-        synchronized (activeValidations) {
-            if (validationCancelled) {
-                throw new SQLException("Connection validation cancelled by shutdown");
-            }
-            activeValidations.put(connection, finished);
-        }
-        try (connection) {
-            connection.execute("SELECT @@VERSION");
-            LOGGER.debug("Successfully tested connection for {} with user '{}'", connection.connectionString(), connection.username());
-            List<String> inaccessible = new ArrayList<>();
-            if (config.getSnapshotMode() != SqlServerConnectorConfig.SnapshotMode.INITIAL_ONLY) {
-                for (String databaseName : config.getDatabaseNames()) {
-                    if (!connection.checkIfConnectedUserHasAccessToCDCTable(databaseName)) {
-                        inaccessible.add(databaseName);
-                    }
-                }
-            }
-            return inaccessible;
-        }
-        finally {
-            synchronized (activeValidations) {
-                activeValidations.remove(connection);
-                finished.complete(null);
-            }
-        }
-    }
-
-    @Override
-    public void cancelValidation() {
-        Map<SqlServerConnection, CompletableFuture<Void>> active;
-        synchronized (activeValidations) {
-            validationCancelled = true;
-            active = Map.copyOf(activeValidations);
-        }
-        // A timed-out caller can return while JDBC is still reading. Await the worker's
-        // connection close before publishing engine cleanup completion.
-        DebeziumException abortFailure = null;
-        for (SqlServerConnection connection : active.keySet()) {
-            try {
-                connection.forceClose();
-            }
-            catch (RuntimeException e) {
-                if (abortFailure == null) {
-                    abortFailure = new DebeziumException("Failed to abort SQL Server validation", e);
-                }
-                else {
-                    abortFailure.addSuppressed(e);
+        connection.execute("SELECT @@VERSION");
+        LOGGER.debug("Successfully tested connection for {} with user '{}'", connection.connectionString(), connection.username());
+        List<String> inaccessible = new ArrayList<>();
+        if (config.getSnapshotMode() != SqlServerConnectorConfig.SnapshotMode.INITIAL_ONLY) {
+            for (String databaseName : config.getDatabaseNames()) {
+                if (!connection.checkIfConnectedUserHasAccessToCDCTable(databaseName)) {
+                    inaccessible.add(databaseName);
                 }
             }
         }
-        active.values().forEach(CompletableFuture::join);
-        if (abortFailure != null) {
-            throw abortFailure;
-        }
+        return inaccessible;
     }
 
     @Override
