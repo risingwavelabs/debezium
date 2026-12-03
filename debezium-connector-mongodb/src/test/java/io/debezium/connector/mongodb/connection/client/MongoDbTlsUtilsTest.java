@@ -5,10 +5,10 @@
  */
 package io.debezium.connector.mongodb.connection.client;
 
-import static org.junit.Assert.assertEquals;
-import static org.junit.Assert.assertNotNull;
-import static org.junit.Assert.assertThrows;
-import static org.junit.Assert.assertTrue;
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.io.ByteArrayInputStream;
 import java.nio.charset.StandardCharsets;
@@ -24,9 +24,8 @@ import java.util.Optional;
 import java.util.Properties;
 
 import org.bouncycastle.asn1.pkcs.PrivateKeyInfo;
-import org.junit.Rule;
-import org.junit.Test;
-import org.junit.rules.TemporaryFolder;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 
 import io.debezium.config.Configuration;
 import io.debezium.connector.mongodb.MongoDbConnectorConfig;
@@ -55,8 +54,8 @@ public class MongoDbTlsUtilsTest {
             -----END CERTIFICATE-----
             """;
 
-    @Rule
-    public TemporaryFolder temporaryFolder = new TemporaryFolder();
+    @TempDir
+    Path temporaryFolder;
 
     @Test
     public void extractsTlsFilesAndPreservesOtherUriOptions() {
@@ -137,7 +136,7 @@ public class MongoDbTlsUtilsTest {
 
     @Test
     public void clientFactoryConsumesPemOptionsDirectlyFromConnectionString() throws Exception {
-        Path caFile = temporaryFolder.newFile("factory-ca.pem").toPath();
+        Path caFile = Files.createFile(temporaryFolder.resolve("factory-ca.pem"));
         Files.writeString(caFile, TEST_CERTIFICATE);
         var config = Configuration.create()
                 .with(
@@ -153,7 +152,7 @@ public class MongoDbTlsUtilsTest {
 
     @Test
     public void createsSslContextFromCertificatePem() throws Exception {
-        Path caFile = temporaryFolder.newFile("ca.pem").toPath();
+        Path caFile = Files.createFile(temporaryFolder.resolve("ca.pem"));
         Files.writeString(caFile, TEST_CERTIFICATE);
 
         var sslContext = MongoDbTlsUtils.createTlsSslContext(
@@ -176,7 +175,7 @@ public class MongoDbTlsUtilsTest {
 
     @Test
     public void rejectsMalformedPem() throws Exception {
-        Path caFile = temporaryFolder.newFile("malformed-ca.pem").toPath();
+        Path caFile = Files.createFile(temporaryFolder.resolve("malformed-ca.pem"));
         Files.writeString(
                 caFile,
                 "-----BEGIN CERTIFICATE-----\nnot-base64!\n-----END CERTIFICATE-----\n");
@@ -296,7 +295,7 @@ public class MongoDbTlsUtilsTest {
     }
 
     private Path writeCaPem(String fileName) throws Exception {
-        Path path = temporaryFolder.newFile(fileName).toPath();
+        Path path = Files.createFile(temporaryFolder.resolve(fileName));
         Files.writeString(path, TEST_CERTIFICATE);
         return path;
     }
@@ -308,7 +307,7 @@ public class MongoDbTlsUtilsTest {
 
     private Path writeClientPem(String fileName, String keyLabel, byte[] key) throws Exception {
         String privateKey = Base64.getMimeEncoder(64, new byte[]{ '\n' }).encodeToString(key);
-        Path path = temporaryFolder.newFile(fileName).toPath();
+        Path path = Files.createFile(temporaryFolder.resolve(fileName));
         Files.writeString(
                 path,
                 TEST_CERTIFICATE
@@ -324,7 +323,7 @@ public class MongoDbTlsUtilsTest {
         KeyStore keyStore = KeyStore.getInstance("PKCS12");
         keyStore.load(null, password);
         keyStore.setKeyEntry("client", keyPair.getPrivate(), password, new Certificate[]{ testCertificate() });
-        Path path = temporaryFolder.newFile(fileName).toPath();
+        Path path = Files.createFile(temporaryFolder.resolve(fileName));
         try (var output = Files.newOutputStream(path)) {
             keyStore.store(output, password);
         }
@@ -336,7 +335,7 @@ public class MongoDbTlsUtilsTest {
         KeyStore trustStore = KeyStore.getInstance("PKCS12");
         trustStore.load(null, password);
         trustStore.setCertificateEntry("ca", testCertificate());
-        Path path = temporaryFolder.newFile(fileName).toPath();
+        Path path = Files.createFile(temporaryFolder.resolve(fileName));
         try (var output = Files.newOutputStream(path)) {
             trustStore.store(output, password);
         }

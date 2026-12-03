@@ -3,10 +3,10 @@ name: RisingWave build
 on:
   pull_request:
     branches:
-      - v3.2.4.rw
+      - v3.7.1.rw
   push:
     branches:
-      - v3.2.4.rw
+      - v3.7.1.rw
   workflow_dispatch:
 
 permissions:
@@ -17,7 +17,7 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  MODULES: debezium-embedded,debezium-connector-mysql,debezium-connector-postgres,debezium-connector-mongodb,debezium-connector-sqlserver,debezium-connector-oracle
+  MODULES: debezium-embedded,debezium-connector-mysql,debezium-connector-mariadb,debezium-connector-postgres,debezium-connector-mongodb,debezium-connector-sqlserver,debezium-connector-oracle
 
 jobs:
   build:

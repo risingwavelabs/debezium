@@ -745,7 +745,7 @@ public class PgOutputMessageDecoder extends AbstractMessageDecoder {
             // to this enum, the list here won't be updated to keep in sync.
 
             if (columnMetadata.getPostgresType().getEnumValues() != null) {
-                List<String> enumValues = columnMetadata.getPostgresType().getEnumValues();
+                List<String> enumValues = List.copyOf(columnMetadata.getPostgresType().getEnumValues());
                 if (!enumValues.isEmpty()) {
                     editor.enumValues(enumValues);
                     LOGGER.trace(
