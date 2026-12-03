@@ -6,6 +6,7 @@
 package io.debezium.engine.source;
 
 import java.util.Map;
+import java.util.concurrent.locks.Lock;
 
 import org.apache.kafka.connect.source.SourceTaskContext;
 import org.apache.kafka.connect.storage.OffsetStorageReader;
@@ -26,6 +27,7 @@ public class EngineSourceTaskContext implements DebeziumSourceTaskContext, Sourc
     private final Map<String, String> config;
     private final OffsetStorageReader offsetReader;
     private final OffsetStorageWriter offsetWriter;
+    private final Lock offsetCommitLock;
     private final OffsetCommitPolicy offsetCommitPolicy;
     private final io.debezium.util.Clock clock;
     private final Transformations transformations;
@@ -34,12 +36,14 @@ public class EngineSourceTaskContext implements DebeziumSourceTaskContext, Sourc
                                    final Map<String, String> config,
                                    final OffsetStorageReader offsetReader,
                                    final OffsetStorageWriter offsetWriter,
+                                   final Lock offsetCommitLock,
                                    final OffsetCommitPolicy offsetCommitPolicy,
                                    final io.debezium.util.Clock clock,
                                    final Transformations transformations) {
         this.config = config;
         this.offsetReader = offsetReader;
         this.offsetWriter = offsetWriter;
+        this.offsetCommitLock = offsetCommitLock;
         this.offsetCommitPolicy = offsetCommitPolicy;
         this.clock = clock;
         this.transformations = transformations;
@@ -58,6 +62,11 @@ public class EngineSourceTaskContext implements DebeziumSourceTaskContext, Sourc
     @Override
     public OffsetStorageWriter offsetStorageWriter() {
         return offsetWriter;
+    }
+
+    @Override
+    public Lock offsetCommitLock() {
+        return offsetCommitLock;
     }
 
     @Override
