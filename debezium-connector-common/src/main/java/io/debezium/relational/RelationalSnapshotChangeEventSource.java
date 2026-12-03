@@ -68,6 +68,7 @@ import io.debezium.pipeline.spi.Partition;
 import io.debezium.pipeline.spi.SnapshotResult;
 import io.debezium.relational.RelationalDatabaseConnectorConfig.SnapshotTablesRowCountOrder;
 import io.debezium.relational.history.SchemaHistory;
+import io.debezium.schema.HistorizedDatabaseSchema;
 import io.debezium.schema.SchemaChangeEvent;
 import io.debezium.snapshot.SnapshotterService;
 import io.debezium.spi.schema.DataCollectionId;
@@ -465,7 +466,7 @@ public abstract class RelationalSnapshotChangeEventSource<P extends Partition, O
             return;
         }
 
-        final SchemaHistory schemaHistory = ((HistorizedRelationalDatabaseSchema) schema).getSchemaHistory();
+        final SchemaHistory schemaHistory = ((HistorizedDatabaseSchema<?>) schema).getSchemaHistory();
         schemaHistory.startBuffering();
         try {
             for (Iterator<TableId> iterator = getTablesForSchemaChange(snapshotContext).iterator(); iterator.hasNext();) {
