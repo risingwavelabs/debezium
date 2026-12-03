@@ -8,9 +8,7 @@ package io.debezium.connector.common;
 import java.sql.SQLException;
 import java.time.Duration;
 import java.util.ArrayList;
-import java.util.HashMap;
 import java.util.Map;
-import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
@@ -20,7 +18,6 @@ import org.apache.kafka.common.config.ConfigValue;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
-import io.debezium.DebeziumException;
 import io.debezium.config.Configuration;
 import io.debezium.jdbc.JdbcConnection;
 import io.debezium.relational.RelationalDatabaseConnectorConfig;
@@ -35,8 +32,7 @@ public abstract class RelationalBaseSourceConnector extends BaseSourceConnector 
 
     private static final Logger LOGGER = LoggerFactory.getLogger(RelationalBaseSourceConnector.class);
 
-    private final Map<CompletableFuture<Void>, Runnable> startupConnections = new HashMap<>();
-    private boolean startupCancelled;
+    private final StartupConnections startupConnections = new StartupConnections();
 
     @Override
     public Config validate(Map<String, String> connectorConfigs) {
@@ -58,32 +54,16 @@ public abstract class RelationalBaseSourceConnector extends BaseSourceConnector 
         return new Config(new ArrayList<>(results.values()));
     }
 
-    @FunctionalInterface
-    protected interface StartupOperation<T> {
-        T run() throws SQLException;
-    }
-
     /** The connection must be lazy: register before the first JDBC operation, and signal only after close. */
-    protected final <T> T withStartupConnection(JdbcConnection connection, Runnable abort, StartupOperation<T> operation) throws SQLException {
-        var finished = new CompletableFuture<Void>();
-        synchronized (startupConnections) {
-            if (startupCancelled) {
-                throw new SQLException("Connector initialization cancelled by shutdown");
+    protected final <T> T withStartupConnection(JdbcConnection connection, Runnable abort, StartupConnections.Operation<T> operation) throws SQLException {
+        return startupConnections.run(abort, () -> {
+            try (connection) {
+                return operation.run();
             }
-            startupConnections.put(finished, abort);
-        }
-        try (connection) {
-            return operation.run();
-        }
-        finally {
-            synchronized (startupConnections) {
-                startupConnections.remove(finished);
-                finished.complete(null);
-            }
-        }
+        });
     }
 
-    protected final <T> T validateWithTimeout(String name, Duration timeout, JdbcConnection connection, Runnable abort, StartupOperation<T> operation)
+    protected final <T> T validateWithTimeout(String name, Duration timeout, JdbcConnection connection, Runnable abort, StartupConnections.Operation<T> operation)
             throws InterruptedException, ExecutionException, TimeoutException {
         var executor = Threads.newSingleThreadExecutor(getClass(), name, "connection-validation");
         try {
@@ -107,29 +87,7 @@ public abstract class RelationalBaseSourceConnector extends BaseSourceConnector 
 
     /** Cancel validation and task-configuration connections before the embedded engine waits for initialization. */
     public void cancelValidation() {
-        Map<CompletableFuture<Void>, Runnable> active;
-        synchronized (startupConnections) {
-            startupCancelled = true;
-            active = Map.copyOf(startupConnections);
-        }
-        DebeziumException abortFailure = null;
-        for (Runnable abort : active.values()) {
-            try {
-                abort.run();
-            }
-            catch (RuntimeException e) {
-                if (abortFailure == null) {
-                    abortFailure = new DebeziumException("Failed to abort startup connection", e);
-                }
-                else {
-                    abortFailure.addSuppressed(e);
-                }
-            }
-        }
-        active.keySet().forEach(CompletableFuture::join);
-        if (abortFailure != null) {
-            throw abortFailure;
-        }
+        startupConnections.cancel();
     }
 
     /**

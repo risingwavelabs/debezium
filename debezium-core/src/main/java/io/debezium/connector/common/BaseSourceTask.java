@@ -458,6 +458,10 @@ public abstract class BaseSourceTask<P extends Partition, O extends OffsetContex
         return result;
     }
 
+    /** Unblock connector-specific startup I/O before the embedded engine waits to stop the task. */
+    public void cancelStartup() {
+    }
+
     @Override
     public final void stop() {
         Throwable commitFailure = null;

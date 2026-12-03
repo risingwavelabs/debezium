@@ -199,7 +199,7 @@ public class AsyncEmbeddedEngineShutdownTest {
         AtomicReference<Boolean> reportedSuccess = new AtomicReference<>();
         AtomicReference<Throwable> reportedError = new AtomicReference<>();
         AtomicReference<Thread> engineThread = new AtomicReference<>();
-        DebeziumEngine<SourceRecord> engine = build(SlowFailConnector.class, (success, message, error) -> {
+        var engine = (AsyncEmbeddedEngine<?>) build(SlowFailConnector.class, (success, message, error) -> {
             reportedSuccess.set(success);
             reportedError.set(error);
             completed.countDown();
@@ -211,23 +211,22 @@ public class AsyncEmbeddedEngineShutdownTest {
                 engine.run();
             });
             assertThat(SlowFailConnector.polling.await(5, TimeUnit.SECONDS)).isTrue();
-            var close = threads.submit(() -> {
-                engine.close();
-                return null;
-            });
+            var close = threads.submit(engine::closeIfNeeded);
             assertThat(SlowFailConnector.stopping.await(5, TimeUnit.SECONDS)).isTrue();
+            assertThat(engine.closeIfNeeded()).isFalse();
             if (interrupt) {
                 engineThread.get().interrupt();
             }
             assertThat(completed.await(5, TimeUnit.SECONDS)).isTrue();
             assertThat(reportedError.get()).isInstanceOf(interrupt ? InterruptedException.class : java.util.concurrent.TimeoutException.class);
             SlowFailConnector.release.countDown();
-            close.get(5, TimeUnit.SECONDS);
+            assertThat(close.get(5, TimeUnit.SECONDS)).isTrue();
             run.get(5, TimeUnit.SECONDS);
             assertThat(reportedSuccess.get()).as("unfinished/failed shutdown must not be reported as success").isFalse();
             org.awaitility.Awaitility.await().atMost(5, TimeUnit.SECONDS)
-                    .until(() -> !((AsyncEmbeddedEngine<?>) engine).hasPendingCleanup());
-            assertThat(((AsyncEmbeddedEngine<?>) engine).getShutdownFailure()).hasMessage("connector cleanup failed");
+                    .until(() -> !engine.hasPendingCleanup());
+            assertThat(engine.closeIfNeeded()).isFalse();
+            assertThat(engine.getShutdownFailure()).hasMessage("connector cleanup failed");
         }
         finally {
             SlowFailConnector.release.countDown();

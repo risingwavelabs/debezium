@@ -5,6 +5,7 @@
  */
 package io.debezium.connector.sqlserver;
 
+import java.sql.SQLException;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -22,6 +23,7 @@ import io.debezium.config.Field;
 import io.debezium.connector.base.ChangeEventQueue;
 import io.debezium.connector.common.BaseSourceTask;
 import io.debezium.connector.common.DebeziumHeaderProducer;
+import io.debezium.connector.common.StartupConnections;
 import io.debezium.connector.sqlserver.metrics.SqlServerMetricsFactory;
 import io.debezium.document.DocumentReader;
 import io.debezium.jdbc.DefaultMainConnectionProvidingConnectionFactory;
@@ -52,6 +54,7 @@ public class SqlServerConnectorTask extends BaseSourceTask<SqlServerPartition, S
     private static final Logger LOGGER = LoggerFactory.getLogger(SqlServerConnectorTask.class);
     private static final String CONTEXT_NAME = "sql-server-connector-task";
 
+    private final StartupConnections startupConnections = new StartupConnections();
     private volatile SqlServerTaskContext taskContext;
     private volatile ChangeEventQueue<DataChangeEvent> queue;
     private volatile SqlServerConnection dataConnection;
@@ -110,8 +113,16 @@ public class SqlServerConnectorTask extends BaseSourceTask<SqlServerPartition, S
 
         final SnapshotterService snapshotterService = connectorConfig.getServiceRegistry().tryGetService(SnapshotterService.class);
 
-        validateSchemaHistory(connectorConfig, dataConnection::validateLogPosition, offsets, schema,
-                snapshotterService.getSnapshotter());
+        SqlServerConnection startupConnection = dataConnection;
+        validateSchemaHistory(connectorConfig, (partition, offset, configuration) -> {
+            try {
+                return startupConnections.run(startupConnection::forceClose,
+                        () -> startupConnection.validateLogPosition(partition, offset, configuration));
+            }
+            catch (SQLException e) {
+                throw new DebeziumException("Could not validate the saved SQL Server log position", e);
+            }
+        }, offsets, schema, snapshotterService.getSnapshotter());
 
         // Set up the task record queue ...
         this.queue = new ChangeEventQueue.Builder<DataChangeEvent>()
@@ -200,6 +211,11 @@ public class SqlServerConnectorTask extends BaseSourceTask<SqlServerPartition, S
         if (coordinator.getErrorHandler().getRetries() > 0 && ((SqlServerChangeEventSourceCoordinator) coordinator).firstStreamingIterationCompletedSuccessfully()) {
             coordinator.getErrorHandler().resetRetries();
         }
+    }
+
+    @Override
+    public void cancelStartup() {
+        startupConnections.cancel();
     }
 
     @Override

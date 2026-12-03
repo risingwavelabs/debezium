@@ -65,6 +65,7 @@ import io.debezium.annotation.VisibleForTesting;
 import io.debezium.config.CommonConnectorConfig;
 import io.debezium.config.Configuration;
 import io.debezium.config.Instantiator;
+import io.debezium.connector.common.BaseSourceTask;
 import io.debezium.connector.common.RelationalBaseSourceConnector;
 import io.debezium.embedded.ConverterBuilder;
 import io.debezium.embedded.DebeziumEngineCommon;
@@ -248,13 +249,7 @@ public final class AsyncEmbeddedEngine<R> implements DebeziumEngine<R>, AsyncEng
             setEngineState(State.STARTING_TASKS, State.POLLING_TASKS);
             runTasksPolling(tasks);
 
-            // Check the state first - if the polling was stopped by calling close() method (not by throwing StopEngineException),
-            // engine is already in STOPPING state.
-            if (State.canBeStopped(getEngineState())) {
-                LOGGER.debug("Stopping " + AsyncEmbeddedEngine.class.getName());
-                setEngineState(State.POLLING_TASKS, State.STOPPING);
-                startShutdown();
-            }
+            closeIfNeeded();
         }
         catch (Throwable t) {
             exitError = t;
@@ -272,27 +267,34 @@ public final class AsyncEmbeddedEngine<R> implements DebeziumEngine<R>, AsyncEng
 
     @Override
     public void close() throws IOException {
-        LOGGER.debug("Engine shutdown called.");
-        // Claim shutdown atomically even if initialization is advancing concurrently.
-        final State engineState = state.getAndUpdate(current -> State.canBeStopped(current) ? State.STOPPING : current);
-
-        // Task startup is ordered against cleanup by each task's lifecycle gate.
-        // Stopping the tasks should be idempotent, but who knows, better to avoid situation when stop is called multiple times.
-        if (engineState == State.STOPPING) {
+        final State previous = requestShutdown();
+        if (previous == State.STOPPING) {
             throw new IllegalStateException("Engine is already being shutting down.");
         }
-
-        // Stopping already stopped engine very likely signals an error in the code using Debezium engine.
-        // Moreover, doing any operations with already stopped engine is forbidden.
-        if (engineState == State.STOPPED) {
+        if (previous == State.STOPPED) {
             throw new IllegalStateException("Engine has been already shut down.");
         }
+    }
 
-        LOGGER.debug("Stopping " + AsyncEmbeddedEngine.class.getName());
-        LOGGER.info("Engine state has changed from '{}' to '{}'", engineState, State.STOPPING);
-        // Cleanup waits for initialization to return, which may require an interrupt.
-        initialization.interruptIfRunning();
-        startShutdown();
+    /**
+     * Request shutdown if no one has requested it yet. The caller that starts cleanup waits up
+     * to the task management timeout, unless it is itself an engine worker.
+     *
+     * @return whether this call started cleanup
+     */
+    public boolean closeIfNeeded() {
+        return State.canBeStopped(requestShutdown());
+    }
+
+    private State requestShutdown() {
+        final State previous = state.getAndUpdate(current -> State.canBeStopped(current) ? State.STOPPING : current);
+        if (State.canBeStopped(previous)) {
+            LOGGER.info("Engine state has changed from '{}' to '{}'", previous, State.STOPPING);
+            // Cleanup waits for initialization to return, which may require an interrupt.
+            initialization.interruptIfRunning();
+            startShutdown();
+        }
+        return previous;
     }
 
     /**
@@ -397,16 +399,11 @@ public final class AsyncEmbeddedEngine<R> implements DebeziumEngine<R>, AsyncEng
     private void closeEngineWithException(Throwable exitError) {
         LOGGER.error("Engine has failed with ", exitError);
 
-        final State stateBeforeStop = getEngineState();
-        // Skip shutting down the engine if it's already being stopped.
-        if (State.canBeStopped(stateBeforeStop) && state.compareAndSet(stateBeforeStop, State.STOPPING)) {
-            LOGGER.info("Engine state has changed from '{}' to '{}'", stateBeforeStop, State.STOPPING);
-            try {
-                startShutdown();
-            }
-            catch (Throwable ct) {
-                LOGGER.error("Failed to close the engine: ", ct);
-            }
+        try {
+            closeIfNeeded();
+        }
+        catch (Throwable ct) {
+            LOGGER.error("Failed to close the engine: ", ct);
         }
     }
 
@@ -766,7 +763,12 @@ public final class AsyncEmbeddedEngine<R> implements DebeziumEngine<R>, AsyncEng
                                 failure -> shutdownError.updateAndGet(previous -> combineFailures(previous, failure)));
                     }
                 });
-                attempts.add(cleanups.submit(() -> runCleanup("source task", () -> lifecycle.stop(finalCommit))));
+                attempts.add(cleanups.submit(() -> {
+                    if (lifecycle.task instanceof BaseSourceTask<?, ?> sourceTask) {
+                        runCleanup("task startup connections", sourceTask::cancelStartup);
+                    }
+                    return runCleanup("source task", () -> lifecycle.stop(finalCommit));
+                }));
             }
             long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(config.getLong(AsyncEngineConfig.TASK_MANAGEMENT_TIMEOUT_MS));
             for (Future<Boolean> attempt : attempts) {
