@@ -6,22 +6,26 @@
 package io.debezium.embedded.async;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import java.io.File;
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.file.Path;
-import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Properties;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
+import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 
 import org.apache.kafka.common.config.ConfigDef;
 import org.apache.kafka.common.errors.InterruptException;
@@ -420,47 +424,115 @@ public class AsyncEmbeddedEngineTest {
 
     @Test
     @FixFor("DBZ-2534")
-    public void testCannotStopWhileTasksAreStarting() throws Exception {
+    public void testCloseWaitsForTaskStartupAndOnlyOneCallerStopsTheEngine() throws Exception {
+        var task = new BlockedTaskLifecycle(null);
+        var completion = new AtomicReference<Throwable>();
+        var engineRun = startEngineWithBlockedTask(task, new TestEngineConnectorCallback() {
+            @Override
+            public void taskStarted() {
+                assertThatThrownBy(engine::close).isInstanceOf(IllegalStateException.class)
+                        .hasMessageContaining("Cannot stop engine while tasks are starting");
+                super.taskStarted();
+            }
+        }, completion);
+        long timeout = AbstractConnectorTest.waitTimeForEngine();
+        try {
+            assertThat(task.startEntered.await(timeout, TimeUnit.SECONDS)).isTrue();
+            var firstClose = closeDuringTaskStartup(true);
+            var secondClose = closeDuringTaskStartup(true);
+            assertThat(task.stopCalls.get()).isZero();
+
+            task.finishStart.countDown();
+            assertThat(task.stopEntered.await(timeout, TimeUnit.SECONDS)).isTrue();
+            Awaitility.await().atMost(timeout, TimeUnit.SECONDS).until(() -> firstClose.isDone() || secondClose.isDone());
+            boolean firstCloseRejected = firstClose.isDone();
+            var rejected = firstCloseRejected ? firstClose : secondClose;
+            var accepted = firstCloseRejected ? secondClose : firstClose;
+            assertThatThrownBy(rejected::get).isInstanceOf(ExecutionException.class)
+                    .hasCauseInstanceOf(IllegalStateException.class)
+                    .hasRootCauseMessage("Engine is already being shutting down.");
+            assertThatThrownBy(engine::close).isInstanceOf(IllegalStateException.class)
+                    .hasMessage("Engine is already being shutting down.");
+            assertThat(accepted.isDone()).isFalse();
+
+            task.finishStop.countDown();
+            assertThat(accepted.get(timeout, TimeUnit.SECONDS)).isTrue();
+            engineRun.get(timeout, TimeUnit.SECONDS);
+            assertThat(completion.get()).isNull();
+            assertThat(task.stopCalls.get()).isEqualTo(1);
+        }
+        finally {
+            task.finishStart.countDown();
+            task.finishStop.countDown();
+        }
+    }
+
+    @Test
+    public void testCloseWaitsForCleanupAfterTaskStartupFails() throws Exception {
+        var startupError = new DebeziumException("task startup failed");
+        var task = new BlockedTaskLifecycle(startupError);
+        var completion = new AtomicReference<Throwable>();
+        var engineRun = startEngineWithBlockedTask(task, new TestEngineConnectorCallback(), completion);
+        long timeout = AbstractConnectorTest.waitTimeForEngine();
+        try {
+            assertThat(task.startEntered.await(timeout, TimeUnit.SECONDS)).isTrue();
+            var close = closeDuringTaskStartup(false);
+            task.finishStart.countDown();
+            assertThat(task.stopEntered.await(timeout, TimeUnit.SECONDS)).isTrue();
+            assertThatThrownBy(() -> close.get(100, TimeUnit.MILLISECONDS)).isInstanceOf(TimeoutException.class);
+
+            task.finishStop.countDown();
+            assertThatThrownBy(() -> close.get(timeout, TimeUnit.SECONDS)).isInstanceOf(ExecutionException.class)
+                    .hasCauseInstanceOf(IllegalStateException.class)
+                    .hasRootCauseMessage("Engine has been already shut down.");
+            engineRun.get(timeout, TimeUnit.SECONDS);
+            assertThat(completion.get()).isSameAs(startupError);
+            assertThat(task.stopCalls.get()).isEqualTo(1);
+        }
+        finally {
+            task.finishStart.countDown();
+            task.finishStop.countDown();
+        }
+    }
+
+    private Future<?> startEngineWithBlockedTask(BlockedTaskLifecycle task, DebeziumEngine.ConnectorCallback callback,
+                                                 AtomicReference<Throwable> completion) {
+        WaitInTaskStartTask.lifecycle = task;
         final Properties props = new Properties();
         props.put(EmbeddedEngineConfig.ENGINE_NAME.name(), "testing-connector");
-        props.setProperty(ConnectorConfig.TASKS_MAX_CONFIG, "1");
-        props.put(EmbeddedEngineConfig.CONNECTOR_CLASS.name(), AsyncEmbeddedEngineTest.WaitInTaskStartConnector.class.getName());
+        props.put(ConnectorConfig.TASKS_MAX_CONFIG, "1");
+        props.put(EmbeddedEngineConfig.CONNECTOR_CLASS.name(), WaitInTaskStartConnector.class.getName());
         props.put(StandaloneConfig.OFFSET_STORAGE_FILE_FILENAME_CONFIG, OFFSET_STORE_PATH.toAbsolutePath().toString());
         props.put(SimpleSourceConnector.BATCH_COUNT, 1);
-        props.put(AsyncEngineConfig.TASK_MANAGEMENT_TIMEOUT_MS, "10");
 
-        CountDownLatch taskStartingLatch = new CountDownLatch(1);
-        CountDownLatch enginStopLatch = new CountDownLatch(1);
-
-        DebeziumEngine.Builder<SourceRecord> builder = new AsyncEmbeddedEngine.AsyncEngineBuilder<>();
-        engine = builder
+        engine = new AsyncEmbeddedEngine.AsyncEngineBuilder<SourceRecord>()
                 .using(props)
-                .using(new TestEngineConnectorCallback())
+                .using(callback)
+                .using((success, message, error) -> completion.set(error))
                 .notifying((records, committer) -> {
-                })
-                .build();
-        engineExecSrv.submit(() -> {
+                }).build();
+        var engineRun = engineExecSrv.submit(() -> {
             LoggingContext.forConnector(getClass().getSimpleName(), "", "engine");
             engine.run();
         });
+        engineExecSrv.shutdown();
+        return engineRun;
+    }
 
-        WaitInTaskStartTask.taskStartingLatch.await(AbstractConnectorTest.waitTimeForEngine(), TimeUnit.SECONDS);
-
-        Exception error = null;
-        try {
-            stopEngine();
-        }
-        catch (Exception e) {
-            error = e;
-        }
-        assertThat(error).isNotNull();
-        assertThat(error).isInstanceOf(IllegalStateException.class);
-        assertThat(error.getMessage())
-                .isEqualTo("Cannot stop engine while tasks are starting, this may lead to leaked resource. Wait for the tasks to be fully started.");
-
-        WaitInTaskStartTask.continueLatch.countDown();
-        waitForTasksToStart(1);
-        stopEngine();
+    private Future<Boolean> closeDuringTaskStartup(boolean interrupted) {
+        var close = new FutureTask<>(() -> {
+            if (interrupted) {
+                Thread.currentThread().interrupt();
+            }
+            engine.close();
+            return Thread.currentThread().isInterrupted();
+        });
+        var closer = new Thread(close, "close-engine-during-startup");
+        closer.start();
+        Awaitility.await().atMost(AbstractConnectorTest.waitTimeForEngine(), TimeUnit.SECONDS)
+                .until(() -> closer.getState() == Thread.State.WAITING || close.isDone());
+        assertThat(close.isDone()).isFalse();
+        return close;
     }
 
     @Test
@@ -1342,25 +1414,52 @@ public class AsyncEmbeddedEngineTest {
         }
     }
 
+    private static class BlockedTaskLifecycle {
+        final CountDownLatch startEntered = new CountDownLatch(1);
+        final CountDownLatch finishStart = new CountDownLatch(1);
+        final CountDownLatch stopEntered = new CountDownLatch(1);
+        final CountDownLatch finishStop = new CountDownLatch(1);
+        final AtomicInteger stopCalls = new AtomicInteger();
+        final DebeziumException startupError;
+
+        BlockedTaskLifecycle(DebeziumException startupError) {
+            this.startupError = startupError;
+        }
+    }
+
     static class WaitInTaskStartTask extends SimpleSourceConnector.SimpleConnectorTask {
 
-        public static CountDownLatch taskStartingLatch = new CountDownLatch(1);
-        public static CountDownLatch continueLatch = new CountDownLatch(1);
+        static BlockedTaskLifecycle lifecycle;
 
         @Override
         public void start(Map<String, String> props) {
-            taskStartingLatch.countDown();
-            try {
-                continueLatch.await(AbstractConnectorTest.waitTimeForEngine(), TimeUnit.SECONDS);
-            }
-            catch (InterruptedException e) {
-                throw new DebeziumException("Waiting for continuation of start was interrupted.");
+            lifecycle.startEntered.countDown();
+            await(lifecycle.finishStart);
+            if (lifecycle.startupError != null) {
+                throw lifecycle.startupError;
             }
         }
 
         @Override
-        public List<SourceRecord> poll() throws InterruptedException {
-            return new ArrayList<SourceRecord>();
+        public void stop() {
+            lifecycle.stopCalls.incrementAndGet();
+            lifecycle.stopEntered.countDown();
+            await(lifecycle.finishStop);
+        }
+
+        private void await(CountDownLatch latch) {
+            try {
+                assertThat(latch.await(AbstractConnectorTest.waitTimeForEngine(), TimeUnit.SECONDS)).isTrue();
+            }
+            catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw new DebeziumException("Task lifecycle wait was interrupted", e);
+            }
+        }
+
+        @Override
+        public List<SourceRecord> poll() {
+            return List.of();
         }
     }
 
