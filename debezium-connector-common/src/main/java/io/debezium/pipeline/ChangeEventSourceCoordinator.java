@@ -359,7 +359,9 @@ public class ChangeEventSourceCoordinator<P extends Partition, O extends OffsetC
 
         streamingSource = changeEventSourceFactory.getStreamingChangeEventSource();
         eventDispatcher.setEventListener(streamingMetrics);
-        streamingConnected(true);
+
+        streamingSource.setOnConnectedCallback(() -> streamingConnected(true));
+
         streamingSource.init(offsetContext);
         registerOffsetActivityMonitor();
 
@@ -374,6 +376,17 @@ public class ChangeEventSourceCoordinator<P extends Partition, O extends OffsetC
         }
         eventDispatcher.setIncrementalSnapshotChangeEventSource(incrementalSnapshotChangeEventSource);
         incrementalSnapshotChangeEventSource.ifPresent(x -> x.init(partition, offsetContext));
+        // Emit an initial heartbeat once streaming is established so downstream consumers can
+        // observe liveness immediately, without waiting for the first interval to elapse.
+        if (eventDispatcher.heartbeatsEnabled()) {
+            // For databases like Postgres, the offset may be empty if no tables are captured in the snapshot.
+            if (offsetContext == null || offsetContext.getOffset() == null || offsetContext.getOffset().isEmpty()) {
+                LOGGER.info("No offset found, skipping the initial heartbeat");
+                return;
+            }
+            LOGGER.info("Emit the initial heartbeat.");
+            eventDispatcher.alwaysDispatchHeartbeatEvent(partition, offsetContext);
+        }
     }
 
     /**
@@ -401,6 +414,13 @@ public class ChangeEventSourceCoordinator<P extends Partition, O extends OffsetC
         }
     }
 
+    private void forceCloseStreamingSourceConnection() {
+        if (streamingSource != null) {
+            streamingSource.forceCloseConnection();
+        }
+        // MySQL (BinaryLogClient) and MongoDB (cursor) are not affected.
+    }
+
     /**
      * Stops this coordinator.
      */
@@ -422,7 +442,20 @@ public class ChangeEventSourceCoordinator<P extends Partition, O extends OffsetC
                 // Clear interrupt flag so the forced termination is always attempted
                 Thread.interrupted();
                 executor.shutdownNow();
-                executor.awaitTermination(shutdownWaitTimeout, TimeUnit.MILLISECONDS);
+                boolean shutdownNowOk = executor.awaitTermination(shutdownWaitTimeout, TimeUnit.MILLISECONDS);
+                if (!shutdownNowOk) {
+                    // shutdownNow() only interrupts; native JDBC commit() ignores
+                    // Thread.interrupt(). Force-close the underlying source connection so the
+                    // wedged commit throws SocketException, allowing the source thread to unwind
+                    // and release upstream resources. See risingwavelabs/risingwave#26075 and
+                    // #26081.
+                    forceCloseStreamingSourceConnection();
+                    boolean forceCloseOk = executor.awaitTermination(shutdownWaitTimeout, TimeUnit.MILLISECONDS);
+                    if (!forceCloseOk) {
+                        LOGGER.warn("Source thread still not terminated after force-closing the connection; "
+                                + "upstream resources may remain held. See risingwavelabs/risingwave#26075 and #26081");
+                    }
+                }
             }
 
             if (!isBlockingSnapshotShutdown) {

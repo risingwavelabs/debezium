@@ -8,6 +8,8 @@ package io.debezium.connector.mysql;
 import java.time.Instant;
 import java.time.temporal.ChronoUnit;
 import java.util.List;
+import java.util.Map;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Predicate;
 
 import org.apache.kafka.connect.source.SourceConnector;
@@ -45,6 +47,8 @@ public class MySqlStreamingChangeEventSource extends BinlogStreamingChangeEventS
 
     private final MySqlConnectorConfig connectorConfig;
     private GtidSet gtidSet;
+    private Runnable onConnectedCallback;
+    private final AtomicBoolean connectedSignaled = new AtomicBoolean(false);
 
     public MySqlStreamingChangeEventSource(MySqlConnectorConfig connectorConfig,
                                            BinlogConnectorConnection connection,
@@ -58,6 +62,27 @@ public class MySqlStreamingChangeEventSource extends BinlogStreamingChangeEventS
                                            BinaryLogClient binaryLogClient) {
         super(connectorConfig, connection, dispatcher, errorHandler, clock, taskContext, schema, metrics, snapshotterService, binaryLogClient);
         this.connectorConfig = connectorConfig;
+    }
+
+    @Override
+    public void setOnConnectedCallback(Runnable callback) {
+        this.onConnectedCallback = callback;
+    }
+
+    @Override
+    protected void configureBinaryLogClient(BinaryLogClient client,
+                                            BinlogConnectorConfig connectorConfig,
+                                            Map<String, Thread> clientThreads,
+                                            BinlogConnectorConnection connection) {
+        super.configureBinaryLogClient(client, connectorConfig, clientThreads, connection);
+        client.registerLifecycleListener(new BinaryLogClient.AbstractLifecycleListener() {
+            @Override
+            public void onConnect(BinaryLogClient client) {
+                if (connectedSignaled.compareAndSet(false, true) && onConnectedCallback != null) {
+                    onConnectedCallback.run();
+                }
+            }
+        });
     }
 
     @Override

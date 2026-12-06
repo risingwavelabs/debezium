@@ -1441,6 +1441,10 @@ public class PostgresConnectorConfig extends RelationalDatabaseConnectorConfig {
         return getConfig().getBoolean(DROP_SLOT_ON_STOP);
     }
 
+    public boolean includeSchemaChangeRecords() {
+        return getConfig().getBoolean(INCLUDE_SCHEMA_CHANGES);
+    }
+
     protected boolean createFailOverSlot() {
         return getConfig().getBoolean(CREATE_FAIL_OVER_SLOT);
     }
@@ -1587,7 +1591,6 @@ public class PostgresConnectorConfig extends RelationalDatabaseConnectorConfig {
             .group(Field.Group.CONNECTOR_ADVANCED, SCHEMA_REFRESH_MODE, INCLUDE_UNKNOWN_DATATYPES, SOURCE_INFO_STRUCT_MAKER)
             .group(Field.Group.CONNECTOR_SNAPSHOT, SNAPSHOT_MODE, SNAPSHOT_ISOLATION_MODE, SNAPSHOT_QUERY_MODE, SNAPSHOT_QUERY_MODE_CUSTOM_NAME, SNAPSHOT_LOCKING_MODE,
                     SNAPSHOT_LOCKING_MODE_CUSTOM_NAME, INCREMENTAL_SNAPSHOT_CHUNK_SIZE)
-            .excluding(INCLUDE_SCHEMA_CHANGES)
             .create();
 
     /**
