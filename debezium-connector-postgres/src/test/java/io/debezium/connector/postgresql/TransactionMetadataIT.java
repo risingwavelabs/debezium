@@ -30,6 +30,7 @@ import org.junit.rules.TestRule;
 import io.debezium.config.Configuration;
 import io.debezium.connector.postgresql.PostgresConnectorConfig.SnapshotMode;
 import io.debezium.connector.postgresql.junit.SkipTestDependingOnDecoderPluginNameRule;
+import io.debezium.connector.postgresql.junit.SkipWhenDecoderPluginNameIsNot;
 import io.debezium.embedded.async.AbstractAsyncEngineConnectorTest;
 import io.debezium.junit.EqualityCheck;
 import io.debezium.junit.SkipWhenKafkaVersion;
@@ -111,6 +112,30 @@ public class TransactionMetadataIT extends AbstractAsyncEngineConnectorTest {
         assertRecordTransactionMetadata(records.get(1), beginTxId, 1, 1);
         assertRecordTransactionMetadata(records.get(2), beginTxId, 2, 1);
         assertEndTransaction(records.get(3), beginTxId, 2, Collect.hashMapOf("s1.a", 1, "s2.a", 1));
+    }
+
+    @Test
+    @SkipWhenDecoderPluginNameIsNot(value = SkipWhenDecoderPluginNameIsNot.DecoderPluginName.PGOUTPUT, reason = "Only pgoutput BEGIN provides the final LSN")
+    public void rowOffsetsIncludeTransactionFinalLsn() throws InterruptedException {
+        TestHelper.dropDefaultReplicationSlot();
+        TestHelper.execute(SETUP_TABLES_STMT);
+        start(PostgresConnector.class, TestHelper.defaultConfig()
+                .with(PostgresConnectorConfig.SNAPSHOT_MODE, SnapshotMode.NO_DATA.getValue())
+                .build());
+        TestHelper.waitForDefaultReplicationSlotBeActive();
+
+        TestHelper.execute(INSERT_STMT);
+        final List<SourceRecord> rows = new ArrayList<>();
+        Awaitility.await().atMost(Duration.ofSeconds(TestHelper.waitTimeForRecords() * 3L)).until(() -> {
+            final SourceRecord record = consumeRecord();
+            if (record != null && (record.topic().endsWith(".s1.a") || record.topic().endsWith(".s2.a"))) {
+                rows.add(record);
+            }
+            return rows.size() == 2;
+        });
+        final Long finalLsn = (Long) rows.get(0).sourceOffset().get("lsn_tx_final");
+        assertThat(finalLsn).isGreaterThan((Long) rows.get(0).sourceOffset().get("lsn"));
+        assertThat(rows.get(1).sourceOffset().get("lsn_tx_final")).isEqualTo(finalLsn);
     }
 
     @Override

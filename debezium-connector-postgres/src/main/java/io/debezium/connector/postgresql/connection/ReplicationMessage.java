@@ -145,6 +145,11 @@ public interface ReplicationMessage {
      */
     Instant getCommitTime();
 
+    /** Final WAL position advertised by pgoutput BEGIN, when available. */
+    default Lsn getTransactionFinalLsn() {
+        return null;
+    }
+
     /**
      * @return An id of transaction to which this change belongs; will not be
      *         present for non-transactional logical decoding messages for instance

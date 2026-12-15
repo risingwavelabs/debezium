@@ -42,6 +42,7 @@ public class PostgresOffsetContext extends CommonOffsetContext<SourceInfo> {
     private boolean lastSnapshotRecord;
     private Lsn lastCompletelyProcessedLsn;
     private Lsn lastCommitLsn;
+    private Lsn transactionFinalLsn;
     private Lsn streamingStoppingLsn = null;
     private final TransactionContext transactionContext;
     private final IncrementalSnapshotContext<TableId> incrementalSnapshotContext;
@@ -94,6 +95,9 @@ public class PostgresOffsetContext extends CommonOffsetContext<SourceInfo> {
         if (lastCompletelyProcessedLsn != null) {
             result.put(LAST_COMPLETELY_PROCESSED_LSN_KEY, lastCompletelyProcessedLsn.asLong());
         }
+        if (transactionFinalLsn != null) {
+            result.put("lsn_tx_final", transactionFinalLsn.asLong());
+        }
         if (lastCommitLsn != null) {
             result.put(LAST_COMMIT_LSN_KEY, lastCommitLsn.asLong());
         }
@@ -130,6 +134,10 @@ public class PostgresOffsetContext extends CommonOffsetContext<SourceInfo> {
      */
     public void updateWalPosition(Lsn lsn, Lsn lastCompletelyProcessedLsn, Instant commitTime, Long txId, Long xmin, Operation messageType) {
         updateWalPosition(lsn, lastCompletelyProcessedLsn, commitTime, txId, xmin, null, messageType);
+    }
+
+    public void setTransactionFinalLsn(Lsn lsn) {
+        transactionFinalLsn = lsn;
     }
 
     public void updateCommitPosition(Lsn lsn, Lsn lastCompletelyProcessedLsn) {

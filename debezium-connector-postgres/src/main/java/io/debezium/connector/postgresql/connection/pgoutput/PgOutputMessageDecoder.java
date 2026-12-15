@@ -73,6 +73,7 @@ public class PgOutputMessageDecoder extends AbstractMessageDecoder {
     private final PostgresConnection connection;
 
     private Instant commitTimestamp;
+    private Lsn transactionFinalLsn;
 
     /** Will be null for a non-transactional decoding message */
     private Long transactionId;
@@ -295,11 +296,11 @@ public class PgOutputMessageDecoder extends AbstractMessageDecoder {
      */
     private void handleBeginMessage(ByteBuffer buffer, ReplicationMessageProcessor processor)
             throws SQLException, InterruptedException {
-        final Lsn lsn = Lsn.valueOf(buffer.getLong()); // LSN
+        transactionFinalLsn = Lsn.valueOf(buffer.getLong());
         this.commitTimestamp = PG_EPOCH.plus(buffer.getLong(), ChronoUnit.MICROS);
         this.transactionId = Integer.toUnsignedLong(buffer.getInt());
         LOGGER.trace("Event: {}", MessageType.BEGIN);
-        LOGGER.trace("Final LSN of transaction: {}", lsn);
+        LOGGER.trace("Final LSN of transaction: {}", transactionFinalLsn);
         LOGGER.trace("Commit timestamp of transaction: {}", commitTimestamp);
         LOGGER.trace("XID of transaction: {}", transactionId);
         processor.process(new TransactionMessage(Operation.BEGIN, transactionId, commitTimestamp));
@@ -515,6 +516,7 @@ public class PgOutputMessageDecoder extends AbstractMessageDecoder {
                             table.id().toDoubleQuotedString(),
                             commitTimestamp,
                             transactionId,
+                            transactionFinalLsn,
                             null,
                             columns));
         }
@@ -568,6 +570,7 @@ public class PgOutputMessageDecoder extends AbstractMessageDecoder {
                             table.id().toDoubleQuotedString(),
                             commitTimestamp,
                             transactionId,
+                            transactionFinalLsn,
                             oldColumns,
                             columns));
         }
@@ -608,6 +611,7 @@ public class PgOutputMessageDecoder extends AbstractMessageDecoder {
                             table.id().toDoubleQuotedString(),
                             commitTimestamp,
                             transactionId,
+                            transactionFinalLsn,
                             columns,
                             null));
         }
@@ -668,6 +672,7 @@ public class PgOutputMessageDecoder extends AbstractMessageDecoder {
                             table.id().toDoubleQuotedString(),
                             commitTimestamp,
                             transactionId,
+                            transactionFinalLsn,
                             lastTableInTruncate));
         }
     }

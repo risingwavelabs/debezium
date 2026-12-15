@@ -12,6 +12,7 @@ import java.util.OptionalLong;
 import io.debezium.connector.postgresql.PostgresStreamingChangeEventSource.PgConnectionSupplier;
 import io.debezium.connector.postgresql.PostgresType;
 import io.debezium.connector.postgresql.TypeRegistry;
+import io.debezium.connector.postgresql.connection.Lsn;
 import io.debezium.connector.postgresql.connection.ReplicationMessage;
 import io.debezium.connector.postgresql.connection.ReplicationMessageColumnValueResolver;
 
@@ -24,11 +25,18 @@ public class PgOutputReplicationMessage implements ReplicationMessage {
     private Operation op;
     private Instant commitTimestamp;
     private Long transactionId;
+    private final Lsn transactionFinalLsn;
     private String table;
     private List<Column> oldColumns;
     private List<Column> newColumns;
 
     public PgOutputReplicationMessage(Operation op, String table, Instant commitTimestamp, Long transactionId, List<Column> oldColumns, List<Column> newColumns) {
+        this(op, table, commitTimestamp, transactionId, null, oldColumns, newColumns);
+    }
+
+    public PgOutputReplicationMessage(Operation op, String table, Instant commitTimestamp, Long transactionId, Lsn transactionFinalLsn,
+                                      List<Column> oldColumns, List<Column> newColumns) {
+        this.transactionFinalLsn = transactionFinalLsn;
         this.op = op;
         this.commitTimestamp = commitTimestamp;
         this.transactionId = transactionId;
@@ -40,6 +48,11 @@ public class PgOutputReplicationMessage implements ReplicationMessage {
     @Override
     public Operation getOperation() {
         return op;
+    }
+
+    @Override
+    public Lsn getTransactionFinalLsn() {
+        return transactionFinalLsn;
     }
 
     @Override

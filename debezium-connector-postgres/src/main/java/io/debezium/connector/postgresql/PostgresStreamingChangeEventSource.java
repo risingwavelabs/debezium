@@ -443,6 +443,9 @@ public class PostgresStreamingChangeEventSource
             lastCompletelyProcessedLsn = lsn;
         }
 
+        // This describes the row's transaction and must never advance the resumable offset.
+        offsetContext.setTransactionFinalLsn(message.getTransactionFinalLsn());
+
         // Tx BEGIN/END event
         if (message.isTransactionalMessage()) {
 
