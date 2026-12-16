@@ -287,15 +287,17 @@ public class SqlServerStreamingChangeEventSource implements StreamingChangeEvent
         this.effectiveOffset = offsetContext;
 
         try {
+            final Lsn inTxLsn = offsetContext.getChangePosition().getInTxLsn();
             final SqlServerStreamingExecutionContext streamingExecutionContext = streamingExecutionContexts.getOrDefault(partition,
                     new SqlServerStreamingExecutionContext(
                             new PriorityQueue<>(Comparator.comparing(SqlServerChangeTable::getStopLsn)),
                             new AtomicReference<>(),
                             offsetContext.getChangePosition(),
                             new AtomicBoolean(false),
-                            // LSN should be increased for the first run only immediately after snapshot completion
-                            // otherwise we might skip an incomplete transaction after restart
-                            offsetContext.isSnapshotCompleted()));
+                            // Increase the LSN on the first run only if the snapshot has completed
+                            // and the saved offset has no change LSN. Otherwise, we might skip
+                            // an incomplete transaction after restart.
+                            offsetContext.isSnapshotCompleted() && (inTxLsn == null || !inTxLsn.isAvailable())));
 
             TxLogPosition lastProcessedPositionOnStart = offsetContext.getChangePosition();
 
