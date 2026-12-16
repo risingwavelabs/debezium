@@ -7,6 +7,7 @@ package io.debezium.connector.postgresql;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
+import java.time.Instant;
 import java.util.HashMap;
 import java.util.Map;
 
@@ -14,6 +15,7 @@ import org.junit.Before;
 import org.junit.Test;
 
 import io.debezium.connector.postgresql.connection.Lsn;
+import io.debezium.connector.postgresql.connection.ReplicationMessage.Operation;
 import io.debezium.doc.FixFor;
 import io.debezium.pipeline.spi.OffsetContext;
 
@@ -29,6 +31,26 @@ public class PostgresOffsetContextTest {
     public void beforeEach() throws Exception {
         this.connectorConfig = new PostgresConnectorConfig(TestHelper.defaultConfig().build());
         this.offsetLoader = new PostgresOffsetContext.Loader(this.connectorConfig);
+    }
+
+    @Test
+    public void transactionFinalLsnIsNotAResumePosition() {
+        Map<String, Object> values = new HashMap<>();
+        values.put(SourceInfo.LSN_KEY, 100L);
+        values.put(PostgresOffsetContext.LAST_COMPLETELY_PROCESSED_LSN_KEY, 100L);
+        values.put(PostgresOffsetContext.LAST_COMMIT_LSN_KEY, 80L);
+        values.put(SourceInfo.TIMESTAMP_USEC_KEY, 12345L);
+        PostgresOffsetContext context = (PostgresOffsetContext) offsetLoader.load(values);
+        context.setTransactionFinalLsn(Lsn.valueOf(300L));
+        context.updateWalPosition(Lsn.valueOf(100L), Lsn.valueOf(100L), Instant.EPOCH, 42L, null, Operation.UPDATE);
+        Map<String, ?> offset = context.getOffset();
+        assertThat(offset.get("lsn_tx")).isEqualTo(300L);
+        assertThat(offset.get(SourceInfo.LSN_KEY)).isEqualTo(100L);
+        assertThat(offset.get(PostgresOffsetContext.LAST_COMMIT_LSN_KEY)).isEqualTo(80L);
+        assertThat(offset.get(PostgresOffsetContext.LAST_COMPLETELY_PROCESSED_LSN_KEY)).isEqualTo(100L);
+        assertThat(offsetLoader.load(offset).getOffset()).doesNotContainKey("lsn_tx");
+        context.updateCommitPosition(Lsn.valueOf(320L), Lsn.valueOf(320L));
+        assertThat(context.getOffset()).doesNotContainKey("lsn_tx");
     }
 
     @Test

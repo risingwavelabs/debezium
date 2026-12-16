@@ -42,6 +42,9 @@ public class PostgresOffsetContext extends CommonOffsetContext<SourceInfo> {
     private boolean lastSnapshotRecord;
     private Lsn lastCompletelyProcessedLsn;
     private Lsn lastCommitLsn;
+    // pgoutput BEGIN identifies the commit record of the transaction being decoded.
+    // This is visibility metadata only. Never use it to resume or acknowledge WAL.
+    private Lsn transactionFinalLsn;
     private Lsn streamingStoppingLsn = null;
     private final TransactionContext transactionContext;
     private final IncrementalSnapshotContext<TableId> incrementalSnapshotContext;
@@ -97,6 +100,9 @@ public class PostgresOffsetContext extends CommonOffsetContext<SourceInfo> {
         if (lastCommitLsn != null) {
             result.put(LAST_COMMIT_LSN_KEY, lastCommitLsn.asLong());
         }
+        if (transactionFinalLsn != null) {
+            result.put("lsn_tx", transactionFinalLsn.asLong());
+        }
         if (sourceInfo.messageType() != null) {
             result.put(SourceInfo.MSG_TYPE_KEY, sourceInfo.messageType().toString());
         }
@@ -132,7 +138,12 @@ public class PostgresOffsetContext extends CommonOffsetContext<SourceInfo> {
         updateWalPosition(lsn, lastCompletelyProcessedLsn, commitTime, txId, xmin, null, messageType);
     }
 
+    void setTransactionFinalLsn(Lsn transactionFinalLsn) {
+        this.transactionFinalLsn = transactionFinalLsn;
+    }
+
     public void updateCommitPosition(Lsn lsn, Lsn lastCompletelyProcessedLsn) {
+        this.transactionFinalLsn = null;
         this.lastCompletelyProcessedLsn = lastCompletelyProcessedLsn;
         this.lastCommitLsn = lsn;
         sourceInfo.updateLastCommit(lsn);
