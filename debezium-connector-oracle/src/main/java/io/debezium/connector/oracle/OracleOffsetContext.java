@@ -294,9 +294,22 @@ public class OracleOffsetContext extends CommonOffsetContext<SourceInfo> {
         this.snapshotPendingTransactions = snapshotPendingTransactions;
     }
 
-    public void removeSnapshotPendingTransaction(String transactionId) {
-        if (snapshotPendingTransactions != null && !snapshotPendingTransactions.isEmpty()) {
-            snapshotPendingTransactions.remove(transactionId);
+    /**
+     * Removes the transactions that were in progress when the snapshot was taken, once the offset SCN has
+     * reached the snapshot SCN.
+     * <p>
+     * These transactions are only looked up for events that are older than the snapshot SCN, and streaming
+     * never reads events that are older than the offset SCN. So from that point on they are not needed, and
+     * they are no longer written to the offsets.
+     */
+    public void removeSnapshotPendingTransactionsIfSnapshotScnReached() {
+        if (snapshotPendingTransactions == null || snapshotPendingTransactions.isEmpty()) {
+            return;
+        }
+
+        final Scn scn = getScn();
+        if (scn != null && !scn.isNull() && snapshotScn != null && !snapshotScn.isNull() && scn.compareTo(snapshotScn) >= 0) {
+            snapshotPendingTransactions = new HashMap<>();
         }
     }
 
