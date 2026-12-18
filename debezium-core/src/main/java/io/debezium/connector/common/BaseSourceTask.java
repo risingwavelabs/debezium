@@ -265,6 +265,12 @@ public abstract class BaseSourceTask<P extends Partition, O extends OffsetContex
             }
             catch (RetriableException e) {
                 LOGGER.warn("Failed to start connector, will re-attempt during polling.", e);
+                try {
+                    doStop();
+                }
+                catch (RuntimeException cleanupException) {
+                    LOGGER.warn("Failed to clean up connector after unsuccessful start; restart will still be attempted.", cleanupException);
+                }
                 restartDelay = ElapsedTimeStrategy.constant(Clock.system(), retriableRestartWait);
                 setTaskState(DebeziumTaskState.RESTARTING);
             }
@@ -460,9 +466,16 @@ public abstract class BaseSourceTask<P extends Partition, O extends OffsetContex
 
     @Override
     public final void stop() {
-        performCommit();
-        stop(false);
-        DebeziumOpenLineageEmitter.cleanup(DebeziumOpenLineageEmitter.connectorContext(config.asMap(), connectorName()));
+        try {
+            performCommit();
+        }
+        catch (Exception e) {
+            LOGGER.warn("Error while performing commit.", e);
+        }
+        finally {
+            stop(false);
+            DebeziumOpenLineageEmitter.cleanup(DebeziumOpenLineageEmitter.connectorContext(config.asMap(), connectorName()));
+        }
     }
 
     private void stop(boolean restart) {
@@ -476,6 +489,7 @@ public abstract class BaseSourceTask<P extends Partition, O extends OffsetContex
                 LOGGER.info("Stopping down connector");
             }
 
+            Throwable shutdownFailure = null;
             try {
                 if (coordinator != null) {
                     coordinator.stop();
@@ -485,10 +499,27 @@ public abstract class BaseSourceTask<P extends Partition, O extends OffsetContex
             catch (InterruptedException e) {
                 Thread.interrupted();
                 LOGGER.error("Interrupted while stopping coordinator", e);
-                throw new ConnectException("Interrupted while stopping coordinator, failing the task");
+                final var exception = new ConnectException("Interrupted while stopping coordinator, failing the task", e);
+                shutdownFailure = exception;
+                throw exception;
             }
-
-            doStop();
+            catch (RuntimeException | Error e) {
+                shutdownFailure = e;
+                throw e;
+            }
+            finally {
+                try {
+                    doStop();
+                }
+                catch (RuntimeException | Error cleanupFailure) {
+                    if (shutdownFailure == null) {
+                        throw cleanupFailure;
+                    }
+                    if (shutdownFailure != cleanupFailure) {
+                        shutdownFailure.addSuppressed(cleanupFailure);
+                    }
+                }
+            }
 
             if (restart) {
                 setTaskState(DebeziumTaskState.RESTARTING);
@@ -506,6 +537,9 @@ public abstract class BaseSourceTask<P extends Partition, O extends OffsetContex
         }
     }
 
+    /**
+     * Releases connector-specific resources, including when coordinator shutdown fails.
+     */
     protected abstract void doStop();
 
     @Override
