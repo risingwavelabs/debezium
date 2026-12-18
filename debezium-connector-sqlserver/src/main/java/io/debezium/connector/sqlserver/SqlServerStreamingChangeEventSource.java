@@ -265,8 +265,10 @@ public class SqlServerStreamingChangeEventSource implements StreamingChangeEvent
                             offsetContext.getChangePosition(),
                             new AtomicBoolean(false),
                             // LSN should be increased for the first run only immediately after snapshot completion
-                            // otherwise we might skip an incomplete transaction after restart
-                            offsetContext.isSnapshotCompleted()));
+                            // otherwise we might skip an incomplete transaction after restart.
+                            // A recovery snapshot also completes, but it reuses a streaming offset. An offset with
+                            // an in-transaction LSN was written by streaming, so its transaction might be incomplete.
+                            offsetContext.isSnapshotCompleted() && !hasInTxLsn(offsetContext.getChangePosition())));
 
             if (!streamingExecutionContexts.containsKey(partition)) {
                 streamingExecutionContexts.put(partition, streamingExecutionContext);
@@ -610,6 +612,10 @@ public class SqlServerStreamingChangeEventSource implements StreamingChangeEvent
         }
 
         return tables.toArray(new SqlServerChangeTable[tables.size()]);
+    }
+
+    private static boolean hasInTxLsn(TxLogPosition position) {
+        return position.getInTxLsn() != null && position.getInTxLsn().isAvailable();
     }
 
     /**
