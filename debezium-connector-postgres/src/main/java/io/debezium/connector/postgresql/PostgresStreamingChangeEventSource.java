@@ -267,6 +267,10 @@ public class PostgresStreamingChangeEventSource
             ReplicationStream stream = this.replicationStream.get();
             stream.startKeepAlive(createMonitoredKeepAliveExecutor());
 
+            final boolean searchRequired = walPosition.searchingEnabled() && this.effectiveOffset.hasCompletelyProcessedPosition();
+            final boolean standbySearch = searchRequired && onConnectedCallback != null
+                    && connection.queryAndMap("SELECT pg_is_in_recovery()", rs -> rs.next() && rs.getBoolean(1));
+
             // If we need to do a pre-snapshot streaming catch up, we should allow the snapshot
             // transaction to persist
             // but normally we want to start streaming without any open transactions.
@@ -276,8 +280,14 @@ public class PostgresStreamingChangeEventSource
 
             this.lastCompletelyProcessedLsn = replicationStream.get().startLsn();
 
-            if (walPosition.searchingEnabled()
-                    && this.effectiveOffset.hasCompletelyProcessedPosition()) {
+            if (searchRequired) {
+                // START_REPLICATION succeeded and keep-alives are running. On a standby the
+                // search may wait indefinitely for a new transaction because heartbeats
+                // cannot write WAL. Report the live connection without bypassing the
+                // locator or enabling offset feedback before message processing starts.
+                if (standbySearch) {
+                    onConnectedCallback.run();
+                }
                 searchWalPosition(context, partition, this.effectiveOffset, stream, walPosition);
                 try {
                     if (!isInPreSnapshotCatchUpStreaming(this.effectiveOffset)) {
@@ -301,8 +311,7 @@ public class PostgresStreamingChangeEventSource
                 stream.startKeepAlive(createMonitoredKeepAliveExecutor());
             }
 
-            // Signal connected only when the final streaming session is ready.
-            if (onConnectedCallback != null) {
+            if (!standbySearch && onConnectedCallback != null) {
                 onConnectedCallback.run();
             }
             processMessages(context, partition, this.effectiveOffset, stream);
