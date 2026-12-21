@@ -108,6 +108,10 @@
                     <groupId>com.sun.xml.fastinfoset</groupId>
                     <artifactId>FastInfoset</artifactId>
                 </exclusion>
+                <exclusion>
+                    <groupId>org.glassfish.jaxb</groupId>
+                    <artifactId>jaxb-runtime</artifactId>
+                </exclusion>
             </exclusions>
         </dependency>
         <!-- Ehcache JAXB implementation dependency -->
