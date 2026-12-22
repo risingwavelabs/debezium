@@ -21,11 +21,17 @@ public class TransactionMessage implements ReplicationMessage {
     private final long transactionId;
     private final Instant commitTime;
     private final Operation operation;
+    private final Lsn finalLsn;
 
-    public TransactionMessage(Operation operation, long transactionId, Instant commitTime) {
+    public TransactionMessage(Operation operation, long transactionId, Instant commitTime, Lsn finalLsn) {
+        this.finalLsn = finalLsn;
         this.operation = operation;
         this.transactionId = transactionId;
         this.commitTime = commitTime;
+    }
+
+    public Lsn getFinalLsn() {
+        return finalLsn;
     }
 
     @Override

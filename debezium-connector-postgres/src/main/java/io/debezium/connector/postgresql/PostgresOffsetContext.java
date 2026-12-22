@@ -21,6 +21,7 @@ import io.debezium.connector.SnapshotType;
 import io.debezium.connector.postgresql.connection.Lsn;
 import io.debezium.connector.postgresql.connection.PostgresConnection;
 import io.debezium.connector.postgresql.connection.ReplicationMessage.Operation;
+import io.debezium.connector.postgresql.connection.TransactionMessage;
 import io.debezium.connector.postgresql.spi.OffsetState;
 import io.debezium.pipeline.CommonOffsetContext;
 import io.debezium.pipeline.source.snapshot.incremental.IncrementalSnapshotContext;
@@ -42,6 +43,7 @@ public class PostgresOffsetContext extends CommonOffsetContext<SourceInfo> {
     private boolean lastSnapshotRecord;
     private Lsn lastCompletelyProcessedLsn;
     private Lsn lastCommitLsn;
+    private TransactionMessage currentTransaction;
     private Lsn streamingStoppingLsn = null;
     private final TransactionContext transactionContext;
     private final IncrementalSnapshotContext<TableId> incrementalSnapshotContext;
@@ -97,6 +99,10 @@ public class PostgresOffsetContext extends CommonOffsetContext<SourceInfo> {
         if (lastCommitLsn != null) {
             result.put(LAST_COMMIT_LSN_KEY, lastCommitLsn.asLong());
         }
+        if (currentTransaction != null && sourceInfo.txId() != null && currentTransaction.getTransactionId().getAsLong() == sourceInfo.txId()
+                && (sourceInfo.messageType() == Operation.INSERT || sourceInfo.messageType() == Operation.UPDATE || sourceInfo.messageType() == Operation.DELETE)) {
+            result.put("tx_final_lsn", currentTransaction.getFinalLsn().asLong());
+        }
         if (sourceInfo.messageType() != null) {
             result.put(SourceInfo.MSG_TYPE_KEY, sourceInfo.messageType().toString());
         }
@@ -130,6 +136,12 @@ public class PostgresOffsetContext extends CommonOffsetContext<SourceInfo> {
      */
     public void updateWalPosition(Lsn lsn, Lsn lastCompletelyProcessedLsn, Instant commitTime, Long txId, Long xmin, Operation messageType) {
         updateWalPosition(lsn, lastCompletelyProcessedLsn, commitTime, txId, xmin, null, messageType);
+    }
+
+    // pgoutput always replays BEGIN when resuming inside a transaction. Never load
+    // this metadata as a restart position or advance the acknowledged commit LSN.
+    void updateTransaction(TransactionMessage message) {
+        currentTransaction = message.getOperation() == Operation.BEGIN ? message : null;
     }
 
     public void updateCommitPosition(Lsn lsn, Lsn lastCompletelyProcessedLsn) {
