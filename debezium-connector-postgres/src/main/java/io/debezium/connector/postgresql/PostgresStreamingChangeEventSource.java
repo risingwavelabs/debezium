@@ -37,6 +37,7 @@ import io.debezium.connector.postgresql.connection.ReplicationConnection;
 import io.debezium.connector.postgresql.connection.ReplicationMessage;
 import io.debezium.connector.postgresql.connection.ReplicationMessage.Operation;
 import io.debezium.connector.postgresql.connection.ReplicationStream;
+import io.debezium.connector.postgresql.connection.TransactionMessage;
 import io.debezium.connector.postgresql.connection.WalPositionLocator;
 import io.debezium.heartbeat.Heartbeat;
 import io.debezium.pipeline.ErrorHandler;
@@ -454,7 +455,9 @@ public class PostgresStreamingChangeEventSource
 
         // Tx BEGIN/END event
         if (message.isTransactionalMessage()) {
-
+            if (message instanceof TransactionMessage transaction) {
+                offsetContext.updateTransaction(transaction);
+            }
             offsetContext.updateWalPosition(
                     lsn,
                     lastCompletelyProcessedLsn,
