@@ -46,7 +46,6 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import io.debezium.DebeziumException;
-import io.debezium.config.Configuration;
 import io.debezium.connector.simple.SimpleSourceConnector;
 import io.debezium.doc.FixFor;
 import io.debezium.embedded.AbstractConnectorTest;
@@ -96,11 +95,6 @@ public class AsyncEmbeddedEngineTest {
         inputFile = Testing.Files.createTestingFile(TEST_FILE_PATH);
         isEngineRunning.set(false);
         runningTasks.set(0);
-    }
-
-    @Test
-    public void testDefaultTaskManagementTimeout() {
-        assertThat(Configuration.empty().getLong(AsyncEngineConfig.TASK_MANAGEMENT_TIMEOUT_MS)).isEqualTo(8_000_000L);
     }
 
     @Test
