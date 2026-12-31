@@ -6,6 +6,7 @@
 package io.debezium.embedded.async;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import java.io.File;
 import java.io.IOException;
@@ -15,13 +16,16 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Properties;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.locks.ReentrantLock;
 
 import org.apache.kafka.common.config.ConfigDef;
 import org.apache.kafka.common.errors.InterruptException;
@@ -51,6 +55,7 @@ import io.debezium.embedded.EmbeddedEngineChangeEvent;
 import io.debezium.embedded.EmbeddedEngineConfig;
 import io.debezium.embedded.EmbeddedEngineHeader;
 import io.debezium.embedded.KafkaConnectUtil;
+import io.debezium.embedded.async.DebeziumAsyncEngineTestUtils.OffsetTrackingTask;
 import io.debezium.engine.ChangeEvent;
 import io.debezium.engine.DebeziumEngine;
 import io.debezium.engine.StopEngineException;
@@ -499,6 +504,108 @@ public class AsyncEmbeddedEngineTest {
         assertThat(error).isNotNull();
         assertThat(error).isInstanceOf(IllegalStateException.class);
         assertThat(error.getMessage()).isEqualTo("Engine has been already shut down.");
+    }
+
+    @Test
+    public void testTaskIsStoppedEvenWhenConsumerIsBlockedDuringShutdown() throws Exception {
+        final Properties props = new Properties();
+
+        props.setProperty(SimpleSourceConnector.BATCH_COUNT, "1");
+        props.setProperty(ConnectorConfig.NAME_CONFIG, "debezium-engine");
+        props.setProperty(ConnectorConfig.CONNECTOR_CLASS_CONFIG, DebeziumAsyncEngineTestUtils.StopTrackingConnector.class.getName());
+        props.setProperty(StandaloneConfig.OFFSET_STORAGE_FILE_FILENAME_CONFIG, OFFSET_STORE_PATH.toAbsolutePath().toString());
+
+        // short timeout so the engine gives up on the starved stop callable quickly
+        props.setProperty(AsyncEngineConfig.TASK_MANAGEMENT_TIMEOUT_MS.name(), "1000");
+
+        DebeziumAsyncEngineTestUtils.StopTrackingTask.stopInvoked.set(false);
+
+        final ReentrantLock blockedSink = new ReentrantLock();
+
+        DebeziumEngine.Builder<SourceRecord> builder = new AsyncEmbeddedEngine.AsyncEngineBuilder<>();
+
+        engine = builder
+                .using(props)
+                .using(new TestEngineConnectorCallback())
+                .notifying((records, committer) -> {
+                    blockedSink.lock();
+                    blockedSink.unlock();
+                }).build();
+
+        blockedSink.lock();
+
+        try {
+            engineExecSrv.submit(() -> {
+                LoggingContext.forConnector(getClass().getSimpleName(), "", "engine");
+                engine.run();
+            });
+
+            // the engine must be blocked
+            Awaitility.await()
+                    .atMost(AbstractConnectorTest.waitTimeForEngine(), TimeUnit.SECONDS)
+                    .until(blockedSink::hasQueuedThreads);
+
+            engine.close();
+
+            assertThat(isEngineRunning.get()).isFalse();
+            assertThat(runningTasks.get()).isEqualTo(0);
+            assertThat(DebeziumAsyncEngineTestUtils.StopTrackingTask.stopInvoked.get()).isTrue();
+        }
+        finally {
+            blockedSink.unlock();
+        }
+    }
+
+    @Test
+    public void testTaskIsStoppedOnlyAfterProcessedOffsetsAreStored() throws Exception {
+        final Properties props = new Properties();
+
+        props.setProperty(SimpleSourceConnector.BATCH_COUNT, "1");
+        props.setProperty(ConnectorConfig.NAME_CONFIG, "debezium-engine");
+        props.setProperty(SimpleSourceConnector.RECORD_COUNT_PER_BATCH, "2");
+        props.setProperty(StandaloneConfig.OFFSET_STORAGE_FILE_FILENAME_CONFIG, OFFSET_STORE_PATH.toAbsolutePath().toString());
+        props.setProperty(ConnectorConfig.CONNECTOR_CLASS_CONFIG, DebeziumAsyncEngineTestUtils.OffsetTrackingConnector.class.getName());
+
+        props.setProperty(AsyncEngineConfig.RECORD_PROCESSING_SHUTDOWN_TIMEOUT_MS.name(), "5000");
+
+        OffsetTrackingTask.stopInvoked.set(false);
+
+        final ReentrantLock busySink = new ReentrantLock();
+
+        engine = new AsyncEmbeddedEngine.AsyncEngineBuilder<SourceRecord>()
+                .using(props)
+                .notifying((records, committer) -> {
+                    committer.markProcessed(records.get(0));
+
+                    // still busy with the batch while the engine is closing
+                    busySink.lock();
+                    busySink.unlock();
+                    committer.markProcessed(records.get(1));
+                }).build();
+
+        final CompletableFuture<Void> closing;
+        busySink.lock();
+        try {
+            engineExecSrv.submit(engine);
+
+            Awaitility.await()
+                    .atMost(AbstractConnectorTest.waitTimeForEngine(), TimeUnit.SECONDS)
+                    .until(busySink::hasQueuedThreads);
+
+            closing = CompletableFuture.runAsync(this::stopEngine);
+
+            // the task must not be stopped while its batch is still being processed
+            assertThatThrownBy(() -> closing.get(1, TimeUnit.SECONDS)).isInstanceOf(TimeoutException.class);
+            assertThat(OffsetTrackingTask.stopInvoked.get()).isFalse();
+        }
+        finally {
+            busySink.unlock();
+        }
+        closing.get(AbstractConnectorTest.waitTimeForEngine(), TimeUnit.SECONDS);
+
+        // the task was stopped only after the batch, so every processed offset is stored
+        assertThat(OffsetTrackingTask.stopInvoked.get()).isTrue();
+        assertThat(OffsetTrackingTask.processedOffset.get()).isEqualTo(OffsetTrackingTask.storedOffset.get());
     }
 
     @Test

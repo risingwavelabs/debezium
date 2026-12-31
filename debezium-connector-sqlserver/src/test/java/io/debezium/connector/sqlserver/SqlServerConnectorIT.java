@@ -35,7 +35,9 @@ import java.util.Set;
 import java.util.TimeZone;
 import java.util.UUID;
 import java.util.concurrent.Callable;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.UnaryOperator;
 import java.util.stream.Collectors;
 
@@ -67,7 +69,9 @@ import io.debezium.data.SourceRecordAssert;
 import io.debezium.data.VerifyRecord;
 import io.debezium.doc.FixFor;
 import io.debezium.embedded.async.AbstractAsyncEngineConnectorTest;
+import io.debezium.embedded.async.AsyncEngineConfig;
 import io.debezium.embedded.async.RetryingCallable;
+import io.debezium.engine.DebeziumEngine;
 import io.debezium.heartbeat.DatabaseHeartbeatImpl;
 import io.debezium.junit.ConditionalFail;
 import io.debezium.junit.Flaky;
@@ -1841,6 +1845,75 @@ public class SqlServerConnectorIT extends AbstractAsyncEngineConnectorTest {
             rs.next();
             assertThat(rs.getInt(1)).isGreaterThanOrEqualTo(1);
         });
+    }
+
+    @Test
+    @FixFor("debezium/dbz#2442")
+    public void shouldResumeFromPersistedLsnAfterShutdownWithBlockedConsumer() throws Exception {
+        final Configuration config = TestHelper.defaultConfig()
+                .with(AsyncEngineConfig.TASK_MANAGEMENT_TIMEOUT_MS, 5000)
+                .with(SqlServerConnectorConfig.SNAPSHOT_MODE, SnapshotMode.INITIAL)
+                .with("database.applicationName", "Debezium blocked consumer restart")
+                .build();
+        final var committed = new CompletableFuture<SourceRecord>();
+        final var unprocessed = new CompletableFuture<SourceRecord>();
+        final var blockedConsumer = new ReentrantLock();
+        final DebeziumEngine.ChangeConsumer<SourceRecord> consumer = (records, committer) -> {
+            for (SourceRecord record : records) {
+                final int id = ((Struct) record.key()).getInt32("id");
+                if (id == 3) {
+                    unprocessed.complete(record);
+                    blockedConsumer.lock();
+                    blockedConsumer.unlock();
+                    return;
+                }
+                committer.markProcessed(record);
+                committer.markBatchFinished();
+                if (id == 2) {
+                    committed.complete(record);
+                }
+            }
+        };
+
+        blockedConsumer.lock();
+        try {
+            start(SqlServerConnector.class, config, loggingCompletion(), null, record -> {
+            }, false, consumer, null);
+            assertConnectorIsRunning();
+            waitForStreamingStarted();
+
+            connection.execute("INSERT INTO tablea VALUES (2, 'persisted')");
+            TestHelper.waitForCdcRecord(connection, "tablea", rs -> rs.getInt("id") == 2);
+            final SourceRecord persisted = committed.get(waitTimeForEngine(), TimeUnit.SECONDS);
+            final var partition = persisted.sourcePartition();
+            assertThat(persisted.sourceOffset()).containsKeys(SourceInfo.COMMIT_LSN_KEY, SourceInfo.CHANGE_LSN_KEY);
+
+            connection.execute("INSERT INTO tablea VALUES (3, 'unprocessed')");
+            TestHelper.waitForCdcRecord(connection, "tablea", rs -> rs.getInt("id") == 3);
+            Awaitility.await().atMost(waitTimeForEngine(), TimeUnit.SECONDS).until(blockedConsumer::hasQueuedThreads);
+
+            engine.close();
+            connection.query("SELECT count(*) FROM sys.dm_exec_sessions WHERE program_name = 'Debezium blocked consumer restart'", rs -> {
+                assertThat(rs.next()).isTrue();
+                assertThat(rs.getInt(1)).isZero();
+            });
+            assertThat(readLastCommittedOffsets(config, List.of(partition)).get(partition))
+                    .containsEntry(SourceInfo.COMMIT_LSN_KEY, persisted.sourceOffset().get(SourceInfo.COMMIT_LSN_KEY))
+                    .containsEntry(SourceInfo.CHANGE_LSN_KEY, persisted.sourceOffset().get(SourceInfo.CHANGE_LSN_KEY));
+        }
+        finally {
+            blockedConsumer.unlock();
+        }
+        stopConnector();
+
+        connection.execute("INSERT INTO tablea VALUES (4, 'after shutdown')");
+        TestHelper.waitForCdcRecord(connection, "tablea", rs -> rs.getInt("id") == 4);
+        start(SqlServerConnector.class, config);
+        assertConnectorIsRunning();
+
+        final List<SourceRecord> resumed = consumeRecordsByTopic(2).allRecordsInOrder();
+        assertThat(resumed).extracting(record -> ((Struct) record.key()).getInt32("id")).containsExactly(3, 4);
+        assertThat(resumed.get(0).sourceOffset()).isEqualTo(unprocessed.get().sourceOffset());
     }
 
     private void restartInTheMiddleOfTx(boolean restartJustAfterSnapshot, boolean afterStreaming) throws Exception {
